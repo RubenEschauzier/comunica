@@ -111,10 +111,20 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
     }
 
     for (const [ index, it ] of this.stemsIterators.entries()) {
-      it.on('readable', () => this.readable = true);
-      it.on('endRead', () => this.onFinishedReading(index));
+      this.listenTo(it, index);
     }
     this.on('end', () => this._end());
+  }
+
+  /**
+   * Follows the operator at the given index: reads it when it becomes readable, notes when its source
+   * has finished, and fails the join when it fails, as the join cannot be complete without it. An
+   * operator's error would otherwise be emitted with nobody listening, and so be thrown.
+   */
+  private listenTo(operator: StemsOperatorStream, index: number): void {
+    operator.on('readable', () => this.readable = true);
+    operator.on('endRead', () => this.onFinishedReading(index));
+    operator.on('error', (error: Error) => this.destroy(error));
   }
 
   /**
@@ -166,8 +176,7 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
     if (stemsOperatorStream.readable){
       this.readable = true;
     }
-    stemsOperatorStream.on('readable', () => this.readable = true);
-    stemsOperatorStream.on('endRead', () => this.onFinishedReading(opIndex));
+    this.listenTo(stemsOperatorStream, opIndex);
     const updatedTable = this.router.addOperator(
       this.routingTable,
       stemsOperatorStream,

@@ -94,6 +94,10 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
    */
   public nPrunedAsAlreadyCovered = 0;
   /**
+   * Whether the source has stopped producing items, by ending or by being destroyed
+   */
+  private sourceFinished = false;
+  /**
    * The variables present in the bindings produced by this operator
    */
   public variables: RDF.Variable[];
@@ -181,7 +185,7 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
     // Check if already ended before setting up listeners
     if (this.sourceIterator.done) {
       // Source is already exhausted, emit endRead immediately
-      setImmediate(() => this.emit('endRead'));
+      setImmediate(() => this.onSourceFinished());
     }
 
     if (this.sourceIterator.readable) {
@@ -190,7 +194,8 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
 
     this.sourceIterator.on('readable', () => this.readable = true);
     this.sourceIterator.on('error', (error: Error) => this.destroy(error));
-    this.sourceIterator.on('end', () => this.emit('endRead'));
+    this.sourceIterator.on('end', () => this.onSourceFinished());
+    this.noticeSourceDestroyed();
 
     this.timestampGenerator = timestampGenerator;
 
@@ -339,6 +344,35 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
   public override _end(): void {
     super._end();
     this.sourceIterator.destroy();
+  }
+
+  private onSourceFinished(): void {
+    if (this.sourceFinished) {
+      return;
+    }
+    this.sourceFinished = true;
+    // Once this operator itself has ended, as it does when it fails or the controller ends, it reads
+    // nothing more and the controller does not wait for it
+    if (!this.done) {
+      this.emit('endRead');
+    }
+  }
+
+  /**
+   * A source destroyed by someone other than this operator, such as another consumer of it, produces
+   * no more items but emits neither 'end' nor, when destroyed without a cause, 'error'. An
+   * AsyncIterator always ends a destroyed iterator through _end(true), so that is where it is
+   * noticed. Any items it had not handed out yet are lost with it; those it did stay in the join.
+   */
+  private noticeSourceDestroyed(): void {
+    const source = <{ _end: (destroy?: boolean) => void }> <unknown> this.sourceIterator;
+    const end = source._end.bind(source);
+    source._end = (destroy?: boolean): void => {
+      end(destroy);
+      if (destroy) {
+        this.onSourceFinished();
+      }
+    };
   }
 
   /**
