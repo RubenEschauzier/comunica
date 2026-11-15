@@ -142,6 +142,14 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
     return this.coveredOperators !== undefined;
   }
 
+  /**
+   * The number of tuples from its source this operator has stored and routed so far: those not dropped
+   * by a composite resource's filter or as already covered.
+   */
+  public get producedFromSource(): number {
+    return this.nProduced;
+  }
+
   protected readonly delegatedPatternFilters = new DelegatedPatternsFilterIndex();
 
   public constructor(

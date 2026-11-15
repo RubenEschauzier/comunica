@@ -16,6 +16,7 @@ import type * as RDF from '@rdfjs/types';
 import { DelegatedPatternsFilter } from './filters/DelegatedPatternsFilter';
 import { DelegatedPatternsFilterIndex } from './filters/DelegatedPatternsFilterIndex';
 import { KeysMergeBindingsContext } from '@comunica/context-entries';
+import type { StemsTimeseries, IStemsJoinState } from './StemsTimeseries';
 
 export class StemsControllerStream extends AsyncIterator<Bindings> {
   /**
@@ -54,9 +55,17 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
    */
   private inRead = false;
   /**
-   * Contains a list of snapshots at given number of tuples processed
+   * Records how the join routes its tuples, at every routing table update
    */
-  public snapshots: Record<number, IAdaptivePlanStatistics> | undefined;
+  private readonly timeseries: StemsTimeseries | undefined;
+  /**
+   * Time spent updating the routing table over the whole execution (ms)
+   */
+  private timeUpdatingRouting = 0;
+  /**
+   * The results the join has produced
+   */
+  private resultsTotal = 0;
   /**
    * Array indicating if operator stream at index i has finished
    * reading the data from its corresponding join entry
@@ -82,7 +91,7 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
     eddieIterators: StemsOperatorStream[],
     router: IStemsRouter,
     updateFrequency: number,
-    snapshotsTracker?: Record<number, IAdaptivePlanStatistics>,
+    timeseries?: StemsTimeseries,
     logger?: Logger,
     logContext?: Record<string, any>,
   ) {
@@ -102,9 +111,12 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
 
     this.endTuples = false;
 
-    this.snapshots = snapshotsTracker;
     this.logger = logger;
     this.logContext = logContext;
+    this.timeseries = timeseries;
+    for (const operator of this.stemsIterators) {
+      this.timeseries?.addOperator(operator, false);
+    }
 
     if (this.stemsIterators.some(it => it.readable)) {
       this.readable = true;
@@ -169,6 +181,7 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
     const opIndex = this.stemsIterators.length;
     this.stemsIterators.push(stemsOperatorStream);
     this.finishedReading.push(0);
+    this.timeseries?.addOperator(stemsOperatorStream, true);
 
     // Ensure that if the other streams are ended and we get a new stream the controller
     // stream stays open
@@ -201,6 +214,7 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
     // Add filters to the operators replaced by this composite resource that filter bindings
     // emitted by the composite resource. This requires the covered operators and domain of the resource
     if (metadata && metadata.anchorTerms && metadata.authoritativeDomain) {
+      this.timeseries?.addComposite(stemsOperatorStream.operatorIndex, metadata.authoritativeDomain);
       const anchors: RDF.Term[] = metadata.anchorTerms;
 
       if (anchors.length === 0) {
@@ -275,14 +289,12 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
   }
 
   public override _end(): void {
-    if (!this.loggedEndEvent && this.snapshots && this.logger) {
+    if (!this.loggedEndEvent && this.timeseries) {
       const finalStatistics = this.buildStatistics();
-      const totalTimeUpdatingTable = Object.values(this.snapshots)
-        .reduce((acc, snapshot) => acc + snapshot.timeToUpdateRouting!, 0);
-      finalStatistics.timeToUpdateRouting = totalTimeUpdatingTable;
-
-      this.snapshots[this.bindingsTotal] = finalStatistics;
-      this.logger.debug(JSON.stringify(this.snapshots, null, 2), this.logContext);
+      finalStatistics.timeToUpdateRouting = this.timeUpdatingRouting;
+      this.timeseries.finish(this.joinState(), finalStatistics);
+      // Without indentation: it puts every number on a line of its own, several times the size
+      this.logger?.debug(JSON.stringify(this.timeseries.statistics), this.logContext);
       this.loggedEndEvent = true;
     }
     for (const it of this.stemsIterators) {
@@ -330,6 +342,7 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
 
         // All done bits equal to 1 (terminal state)
         if (nextRoutes === undefined || nextRoutes.length === 0) {
+          this.resultsTotal++;
           return item;
         }
 
@@ -351,11 +364,8 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
           const start = performance.now();
           this.routingTable = this.router.updateRouteTable(this.stemsIterators, this.routingTable);
           const end = performance.now();
-          if (this.logger && this.logContext && this.snapshots) {
-            const statisticsAtUpdate = this.buildStatistics();
-            statisticsAtUpdate.timeToUpdateRouting = (end - start);
-            this.snapshots[this.bindingsTotal] = statisticsAtUpdate;
-          }
+          this.timeUpdatingRouting += end - start;
+          this.timeseries?.endInterval(this.joinState(), end - start);
 
           this.bindingsSinceUpdate = 0;
         }
@@ -471,6 +481,18 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
         joinVars: step.joinVars,
       });
     }
+  }
+
+  /**
+   * The state of the join as the timeseries records it.
+   */
+  private joinState(): IStemsJoinState {
+    return {
+      operators: this.stemsIterators,
+      routingTable: this.routingTable,
+      bindings: this.bindingsTotal,
+      results: this.resultsTotal,
+    };
   }
 
   public buildStatistics(): IAdaptivePlanStatistics {

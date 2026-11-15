@@ -16,7 +16,6 @@ import type {
   BindingsStream,
   ComunicaDataFactory,
   IActionContext,
-  IAdaptivePlanStatistics,
   IJoinEntry,
   IJoinEntryWithMetadata,
 } from '@comunica/types';
@@ -29,6 +28,7 @@ import { traqulaIndentation } from '@traqula/core';
 import { Generator } from '@traqula/generator-sparql-1-2';
 
 import { StemsControllerStream, TimestampGenerator } from './StemsControllerStream';
+import { StemsTimeseries } from './StemsTimeseries';
 import type { JoinFunction } from './StemsOperatorStream';
 import { StemsOperatorStream } from './StemsOperatorStream';
 import type { IStemsRouterFactory } from './routers/BaseRouter';
@@ -151,17 +151,17 @@ export class ActorRdfJoinMultiStems extends ActorRdfJoin<IActorRdfJoinMultiStems
       const router = this.routerFactory.createRouter();
 
       // Every connected component runs its own controller and counts its bindings on its own, so
-      // a series shared between them would have them overwrite each other at equal counts and
-      // interleave into something unreadable where they do not. Each gets its own series, holding
-      // the operations it covers so the series can be matched back to the part of the query it
-      // describes
-      let snapshots: Record<number, IAdaptivePlanStatistics> | undefined;
+      // each gets its own statistics, holding the operations it covers so that they can be matched
+      // back to the part of the query they describe
+      let timeseries: StemsTimeseries | undefined;
       if (componentStatistics && !skipLog) {
-        snapshots = {};
-        componentStatistics.push({
-          operations: connectedComponentEntries.map(entry => this.operationToSparql(entry.operation)),
-          snapshots,
-        });
+        timeseries = new StemsTimeseries(
+          connectedComponentEntries.map(entry => this.operationToSparql(entry.operation)),
+          operations => this.operationToSparql(operations.length === 1 ?
+            operations[0] :
+            this.statisticsAlgebraFactory.createJoin(operations)),
+        );
+        componentStatistics.push(timeseries.statistics);
       }
 
       let logContext: Record<string, any> | undefined;
@@ -177,7 +177,7 @@ export class ActorRdfJoinMultiStems extends ActorRdfJoin<IActorRdfJoinMultiStems
         stemOperators,
         router,
         this.routerUpdateFrequency,
-        snapshots,
+        timeseries,
         logger,
         logContext,
       );
