@@ -341,6 +341,13 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
     this.sourceIterator.destroy();
   }
 
+  /**
+   * Whether this operator still holds work
+   */
+  public hasPendingWork(): boolean {
+    return (<any> this)._buffer.length > 0 || this.matchIdx < this.matches.length;
+  }
+
   public push(item: IEddieJoinEntry): void {
     if ((<any> this)._buffer.length === 0) {
       const now = performance.now();

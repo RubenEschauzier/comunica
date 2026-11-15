@@ -50,6 +50,10 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
   private readonly logContext: Record<string, any> | undefined;
   private loggedEndEvent = false;
   /**
+   * Whether read() is running, during which an item read from an operator can be on its way to the next
+   */
+  private inRead = false;
+  /**
    * Contains a list of snapshots at given number of tuples processed
    */
   public snapshots: Record<number, IAdaptivePlanStatistics> | undefined;
@@ -108,20 +112,33 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
 
     for (const [ index, it ] of this.stemsIterators.entries()) {
       it.on('readable', () => this.readable = true);
-      it.on('endRead', () => {
-        // When all eddiestreams finished creating new tuples,
-        // we only need to process the remaining tuples in buffers
-        this.finishedReading[index] = 1;
-        if (this.finishedReading.every(val => val === 1)) {
-          this.endTuples = true;
-          const hasBufferedData = this.stemsIterators.some(op => op.readable && !op.ended);
-          if (!hasBufferedData) {
-            this._end();
-          }
-        }
-      });
+      it.on('endRead', () => this.onFinishedReading(index));
     }
     this.on('end', () => this._end());
+  }
+
+  /**
+   * Called once the source of the operator at the given index has ended. Once every source has, only
+   * the intermediate results still held by the operators are left to process. If none holds any, the
+   * join ends right away, without waiting for a consumer to read. Otherwise read() processes them, and
+   * the join ends after a pass over the operators that produces nothing.
+   *
+   * Whether an operator holds work is decided from its buffer and pending matches, not from its readable
+   * flag: the flag does not tell whether intermediate results are still being routed between operators,
+   * and ending on it can drop them.
+   */
+  private onFinishedReading(index: number): void {
+    this.finishedReading[index] = 1;
+    if (this.finishedReading.every(val => val === 1)) {
+      this.endTuples = true;
+      // Within read(), an item it just read may not have reached any operator yet, and read() ends the
+      // join itself once a pass produces nothing
+      if (this.inRead || this.stemsIterators.some(operator => operator.hasPendingWork())) {
+        this.readable = true;
+      } else {
+        this._end();
+      }
+    }
   }
 
   get numOperators(){
@@ -150,18 +167,7 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
       this.readable = true;
     }
     stemsOperatorStream.on('readable', () => this.readable = true);
-    stemsOperatorStream.on('endRead', () => {
-      // When all eddiestreams finished creating new tuples,
-      // we only need to process the remaining tuples in buffers
-      this.finishedReading[opIndex] = 1;
-      if (this.finishedReading.every(val => val === 1)) {
-        this.endTuples = true;
-        const hasBufferedData = this.stemsIterators.some(op => op.readable && !op.ended);
-        if (!hasBufferedData) {
-          this._end();
-        }
-      }
-    });
+    stemsOperatorStream.on('endRead', () => this.onFinishedReading(opIndex));
     const updatedTable = this.router.addOperator(
       this.routingTable,
       stemsOperatorStream,
@@ -277,6 +283,15 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
   }
 
   public override read(): null | Bindings {
+    this.inRead = true;
+    try {
+      return this.readOperators();
+    } finally {
+      this.inRead = false;
+    }
+  }
+
+  private readOperators(): null | Bindings {
     while (true) {
       let item: Bindings | null = null;
       let producedResults = false;
@@ -337,9 +352,11 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
         }
       }
 
-      // If none of the eddieIterators have a match for us
-      // this stream is not readable.
-      if (this.endTuples && item === null) {
+      // Every source has ended and a whole pass over the operators produced nothing: no operator holds
+      // anything left to process, so the join is done. That the last operator of the pass returned
+      // nothing is not enough: an item read earlier in the same pass may have been routed into the
+      // buffer of an operator the pass had already visited.
+      if (this.endTuples && !producedResults) {
         this._end();
         return null;
       }
