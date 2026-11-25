@@ -2008,6 +2008,50 @@ describe('QuerySourceSparql', () => {
       });
     });
 
+    it('should ask for N-Triples first, keeping the datatype of literals Turtle would abbreviate', async() => {
+      const thisMediator: any = {
+        mediate: jest.fn(() => ({
+          headers: new Headers({ 'Content-Type': 'application/n-triples' }),
+          body: Readable.from([ `<http://ex.org/s1> <http://ex.org/p1> "4587"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n` ]),
+          ok: true,
+        })),
+      };
+      source = new QuerySourceSparql(
+        url,
+        url,
+        ctx,
+        thisMediator,
+        mediatorQuerySerialize,
+        'values',
+        DF,
+        AF,
+        BF,
+        false,
+        64,
+        10,
+        true,
+        true,
+        0,
+        false,
+
+        {},
+      );
+
+      await expect(source.queryQuads(
+        AF.createConstruct(AF.createPattern(iriS, DF.variable('p'), iriO), []),
+        ctx,
+      ).toArray()).resolves
+        .toBeRdfIsomorphic([
+          DF.quad(
+            DF.namedNode('http://ex.org/s1'),
+            DF.namedNode('http://ex.org/p1'),
+            DF.literal('4587', DF.namedNode('http://www.w3.org/2001/XMLSchema#decimal')),
+          ),
+        ]);
+      const headers: Headers = thisMediator.mediate.mock.calls[0][0].init.headers;
+      expect(headers.get('accept')).toBe('application/n-triples,text/turtle;q=0.9');
+    });
+
     it('should emit metadata', async() => {
       const thisMediator: any = {
         mediate: jest.fn((action: any) => {

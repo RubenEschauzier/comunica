@@ -28,6 +28,7 @@ import { SparqlEndpointFetcher } from 'fetch-sparql-endpoint';
 import { LRUCache } from 'lru-cache';
 import { uniqTerms } from 'rdf-terms';
 import type { BindMethod } from './ActorQuerySourceIdentifyHypermediaSparql';
+import { SparqlEndpointFetcherNTriples } from './SparqlEndpointFetcherNTriples';
 
 export class QuerySourceSparql implements IQuerySource {
   /**
@@ -107,7 +108,7 @@ export class QuerySourceSparql implements IQuerySource {
 
     QuerySourceSparql.sharedQueryParser ??= (<{ sparqlQueryParser: ISparqlEndpointFetcherArgs['sparqlQueryParser'] }>
       <unknown> new SparqlEndpointFetcher()).sparqlQueryParser;
-    this.endpointFetcher = new SparqlEndpointFetcher({
+    this.endpointFetcher = new SparqlEndpointFetcherNTriples({
       method,
       sparqlQueryParser: QuerySourceSparql.sharedQueryParser,
       fetch: async(input: Request | string, init?: RequestInit) => {
