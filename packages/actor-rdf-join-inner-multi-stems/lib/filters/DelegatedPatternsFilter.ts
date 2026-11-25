@@ -1,6 +1,6 @@
 import { Bindings } from "@comunica/utils-bindings-factory";
 import type * as RDF from "@rdfjs/types";
-import { bitForIndex, getSetBitIndexes, isDisjointMask } from "../utils/BitUtils";
+import { bitForIndex, getSetBitIndexes, hasAllBits, isDisjointMask } from "../utils/BitUtils";
 
 /**
  * Characters that may follow a subject domain without the term leaving it: a path
@@ -89,7 +89,13 @@ export interface IDelegatedPatterns {
   //  * The domains (selectors)
   //  */
   // domains: IParsedUri[];
-  shouldFilter: (binding: Bindings, doneMask: number, crMask: number, partTimestamps?: number[]) => boolean;
+  shouldFilter: (
+    binding: Bindings,
+    doneMask: number,
+    crMask: number,
+    partTimestamps?: number[],
+    crDoneMask?: number,
+  ) => boolean;
 }
 
 
@@ -143,10 +149,24 @@ export class DelegatedPatternsFilter implements IDelegatedPatterns {
    * @param partTimestamps For an intermediate result, the timestamps of the tuples it joined (see
    * IStemsBindingsMetadata#partTimestamps): it is only discarded when it joined a part of the block stored
    * after the claim was registered. Omitted for a tuple being stored, which is such a part itself.
+   * @param crDoneMask The join entries the mapping got from composite resources (the union of their blocks).
   */
-  public shouldFilter(binding: Bindings, doneMask: number, crMask: number, partTimestamps?: number[]): boolean {
+  public shouldFilter(
+    binding: Bindings,
+    doneMask: number,
+    crMask: number,
+    partTimestamps?: number[],
+    crDoneMask = 0,
+  ): boolean {
     // Don't filter bindings touched by the CR that created this filter.
     if (!isDisjointMask(crMask, this.ownerBit)){
+      return false;
+    }
+    // Nor bindings that got the whole block from other CRs: the filter drops the block's solutions the base
+    // operators produce within the domain, and these come from a CR claiming them itself. That is a CR whose
+    // block extends this one on the same pod (a star together with the hop hanging off it), as CRs whose
+    // blocks overlap otherwise claim disjoint domains.
+    if (hasAllBits(crDoneMask, this.blockMask)) {
       return false;
     }
 

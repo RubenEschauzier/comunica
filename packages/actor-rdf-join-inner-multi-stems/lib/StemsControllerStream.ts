@@ -472,6 +472,7 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
             partialResultMetadata.done,
             partialResultMetadata.crMask,
             partialResultMetadata.partTimestamps ?? [],
+            this.crDoneMask(partialResultMetadata.crMask),
           )) {
             continue;
           }
@@ -522,6 +523,17 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
         return null;
       }
     }
+  }
+
+  /**
+   * The join entries the CRs in the mask answer: the union of their blocks.
+   */
+  protected crDoneMask(crMask: number): number {
+    let mask = 0;
+    for (const index of getSetBitIndexes(crMask)) {
+      mask = mergeMasks(mask, this.stemsIterators[index].doneBitMask);
+    }
+    return mask;
   }
 
   /**

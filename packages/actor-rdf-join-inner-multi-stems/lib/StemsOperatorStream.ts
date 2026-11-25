@@ -654,7 +654,8 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
       // possible join variable. And possible cartesian products
       if (joinVars === undefined) {
         const crMask = this.isCompositeResource ? bitForIndex(this.operatorIndex) : 0;
-        if (this.delegatedPatternFilters.shouldFilter(<Bindings> item, this.doneBitMask, crMask)){
+        const crDoneMask = this.isCompositeResource ? this.doneBitMask : 0;
+        if (this.delegatedPatternFilters.shouldFilter(<Bindings> item, this.doneBitMask, crMask, undefined, crDoneMask)){
           this.nFilteredByAuthoritativeSource++;
           continue;
         }

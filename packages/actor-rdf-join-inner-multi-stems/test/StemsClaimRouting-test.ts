@@ -80,6 +80,8 @@ describe('SteMs routing with claimed composite resources', () => {
     batches: Row[][];
     // For a bound composite, the variable and the values each batch is sent with
     bound?: { variable: string; values: string[][] };
+    // The rows of the block requested whole
+    rows: Row[];
   }
 
   interface ICase {
@@ -105,6 +107,27 @@ describe('SteMs routing with claimed composite resources', () => {
       blocks: [[ 1, 2 ], [ 3 ], [ 0 ], [ 0, 1 ], [ 2, 3 ]],
     },
   ];
+  // The same star, also together with the hop hanging off d (an extended block, see forward)
+  const NESTED_SHAPES = [
+    SHAPES[0],
+    { patterns: SHAPES[1].patterns, blocks: [[ 1, 2 ], [ 1, 2, 3 ], [ 0, 1 ], [ 3 ], [ 0 ]]},
+  ];
+
+  /**
+   * Whether the large block is the small one extended forward: its other patterns all have as subject an object
+   * variable of the small block that is no subject in it, a hop hanging off it as extended blocks take it in.
+   * Such a hop's triples are in the pod of its subject, so the large block is complete within the pod for the
+   * rows of the small one it extends.
+   */
+  function forward(patterns: [string, string][], small: number[], large: number[]): boolean {
+    if (large.length <= small.length || !small.every(p => large.includes(p))) {
+      return false;
+    }
+    const subjects = new Set(small.map(p => patterns[p][0]));
+    const objects = new Set(small.map(p => patterns[p][1]));
+    return large.filter(p => !small.includes(p))
+      .every(p => objects.has(patterns[p][0]) && !subjects.has(patterns[p][0]));
+  }
 
   function join(relations: Row[][]): Row[] {
     let result: Row[] = [{}];
@@ -127,11 +150,15 @@ describe('SteMs routing with claimed composite resources', () => {
    * single patterns). Otherwise chains as well, in which some patterns bind only part of the anchors, so
    * that their tuples cannot be dropped when stored and the split between the routes has to be decided on
    * the whole solution of the block.
+   * With nested, a block and its forward extension may share a pod, as a star and the star with its hop are
+   * sent together (one OPTIONAL request, or two requests): both whole, the star holding only the rows the
+   * extension does not extend.
    */
-  function generateCase(seed: number, anchorComplete: boolean, boundRequests = false): ICase {
+  function generateCase(seed: number, anchorComplete: boolean, boundRequests = false, nested = false): ICase {
     const random = mulberry32(seed);
     const pick = (n: number): number => Math.floor(random() * n);
-    const shape = SHAPES[pick(SHAPES.length)];
+    const shapes = nested ? NESTED_SHAPES : SHAPES;
+    const shape = shapes[pick(shapes.length)];
     const value = (): string => `${POD(pick(3))}e${pick(2)}`;
     const base = shape.patterns.map(([ s, o ]) => {
       const rows = new Map<string, Row>();
@@ -151,8 +178,10 @@ describe('SteMs routing with claimed composite resources', () => {
       .sort(() => random() - 0.5)
       .slice(0, 1 + pick(3));
     for (const patterns of blocks) {
+      const sharesPod = (other: IComposite): boolean => nested &&
+        (forward(shape.patterns, other.patterns, patterns) || forward(shape.patterns, patterns, other.patterns));
       const taken = new Set(composites
-        .filter(other => other.patterns.some(p => patterns.includes(p)))
+        .filter(other => other.patterns.some(p => patterns.includes(p)) && !sharesPod(other))
         .flatMap(other => other.domains));
       const free = [ 0, 1 ].filter(pod => !taken.has(pod));
       if (free.length === 0) {
@@ -184,9 +213,31 @@ describe('SteMs routing with claimed composite resources', () => {
           domains,
           batches: batchValues.map(batch => rows.filter(row => batch.includes(row[variable]))),
           bound: { variable, values: batchValues },
+          rows,
         });
       } else {
-        composites.push({ patterns, domains, batches: [ rows ]});
+        composites.push({ patterns, domains, batches: [ rows ], rows });
+      }
+    }
+
+    const sharing = (small: IComposite, large: IComposite): boolean =>
+      forward(shape.patterns, small.patterns, large.patterns) && small.domains.some(pod => large.domains.includes(pod));
+    // A bound extended block is sent on its own, so a block and its extension sharing a pod are both whole
+    for (const small of composites) {
+      for (const large of composites.filter(other => sharing(small, other))) {
+        for (const composite of [ small, large ]) {
+          composite.batches = [ composite.rows ];
+          delete composite.bound;
+        }
+      }
+    }
+    // The star holds only the rows its extension does not extend: those whose hop is missing or leaves the pod
+    const key = (patterns: number[], row: Row): string =>
+      [ ...new Set(patterns.flatMap(p => shape.patterns[p])) ].sort().map(name => `${name}=${row[name]}`).join(';');
+    for (const small of composites) {
+      for (const large of composites.filter(other => sharing(small, other))) {
+        const extended = new Set(large.rows.map(row => key(small.patterns, row)));
+        small.batches = small.batches.map(batch => batch.filter(row => !extended.has(key(small.patterns, row))));
       }
     }
 
@@ -365,14 +416,23 @@ describe('SteMs routing with claimed composite resources', () => {
       decisions = 0;
     });
 
-    it.each(routers.flatMap(([ name, createRouter ]): [string, string, () => IStemsRouter, boolean, boolean][] => [
-      [ 'stars', name, createRouter, true, false ],
-      [ 'chains', name, createRouter, false, false ],
-      [ 'bound requests', name, createRouter, false, true ],
-    ]))('produces the plain join exactly once for %s (%s router)', async(_shapes, __, createRouter, anchorComplete, bound) => {
+    type Variant = [string, string, () => IStemsRouter, boolean, boolean, boolean];
+    it.each(routers.flatMap(([ name, createRouter ]): Variant[] => [
+      [ 'stars', name, createRouter, true, false, false ],
+      [ 'chains', name, createRouter, false, false, false ],
+      [ 'bound requests', name, createRouter, false, true, false ],
+      [ 'blocks sent together with their extension', name, createRouter, false, true, true ],
+    ]))('produces the plain join exactly once for %s (%s router)', async(
+      _shapes,
+      __,
+      createRouter,
+      anchorComplete,
+      bound,
+      nested,
+    ) => {
       const failures: string[] = [];
       for (const seed of seeds) {
-        const testCase = generateCase(seed, anchorComplete, bound);
+        const testCase = generateCase(seed, anchorComplete, bound, nested);
         const expected = join(testCase.base).map(serialize).sort();
         const actual = await runWithTimeout(testCase, createRouter());
         if (actual === undefined) {

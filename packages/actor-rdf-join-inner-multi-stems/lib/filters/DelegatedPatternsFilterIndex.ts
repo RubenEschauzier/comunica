@@ -1,5 +1,5 @@
 import type { Bindings } from '@comunica/utils-bindings-factory';
-import { isDisjointMask } from '../utils/BitUtils';
+import { hasAllBits, isDisjointMask } from '../utils/BitUtils';
 import type { DelegatedPatternsFilter, IDelegatedPatterns } from './DelegatedPatternsFilter';
 
 /**
@@ -89,10 +89,17 @@ export class DelegatedPatternsFilterIndex implements IDelegatedPatterns {
     this.filterCount++;
   }
 
-  public shouldFilter(binding: Bindings, doneMask: number, crMask: number, partTimestamps?: number[]): boolean {
+  public shouldFilter(
+    binding: Bindings,
+    doneMask: number,
+    crMask: number,
+    partTimestamps?: number[],
+    crDoneMask = 0,
+  ): boolean {
     for (const group of this.groupList) {
       // The masks are the same for every filter of the group, so they are tested once for all of them
-      if (!isDisjointMask(crMask, group.ownerBit) || isDisjointMask(doneMask, group.blockMask)) {
+      if (!isDisjointMask(crMask, group.ownerBit) || isDisjointMask(doneMask, group.blockMask) ||
+        hasAllBits(crDoneMask, group.blockMask)) {
         continue;
       }
       if (group.filters.length <= DelegatedPatternsFilterIndex.SCAN_THRESHOLD) {
