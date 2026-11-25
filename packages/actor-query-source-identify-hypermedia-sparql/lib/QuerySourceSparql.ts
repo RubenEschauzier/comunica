@@ -23,6 +23,7 @@ import { estimateCardinality } from '@comunica/utils-query-operation';
 import type * as RDF from '@rdfjs/types';
 import type { AsyncIterator } from 'asynciterator';
 import { TransformIterator, wrap } from 'asynciterator';
+import type { ISparqlEndpointFetcherArgs } from 'fetch-sparql-endpoint';
 import { SparqlEndpointFetcher } from 'fetch-sparql-endpoint';
 import { LRUCache } from 'lru-cache';
 import { uniqTerms } from 'rdf-terms';
@@ -54,6 +55,12 @@ export class QuerySourceSparql implements IQuerySource {
   private readonly bindingsFactory: BindingsFactory;
 
   private readonly endpointFetcher: SparqlEndpointFetcher;
+  /**
+   * One SPARQL query parser for all sources. A fetcher otherwise builds its own (a full grammar, about 16 ms of
+   * CPU each), although sources never ask it to parse a query; under link traversal a source is created for
+   * every discovered endpoint and derived resource, at the moment it is found.
+   */
+  private static sharedQueryParser: ISparqlEndpointFetcherArgs['sparqlQueryParser'];
   private readonly cache: LRUCache<string, QueryResultCardinality> | undefined;
 
   private lastSourceContext: IActionContext | undefined;
@@ -98,8 +105,11 @@ export class QuerySourceSparql implements IQuerySource {
       method = 'QUERY';
     }
 
+    QuerySourceSparql.sharedQueryParser ??= (<{ sparqlQueryParser: ISparqlEndpointFetcherArgs['sparqlQueryParser'] }>
+      <unknown> new SparqlEndpointFetcher()).sparqlQueryParser;
     this.endpointFetcher = new SparqlEndpointFetcher({
       method,
+      sparqlQueryParser: QuerySourceSparql.sharedQueryParser,
       fetch: async(input: Request | string, init?: RequestInit) => {
         // The advertisement may be stale, or an intermediary may not know the method,
         // in which case we permanently fall back to a direct POST, which carries an identical body.
