@@ -13,12 +13,41 @@ import type { StemsOperatorStream, ISelectivityData } from './StemsOperatorStrea
 import type { IRouteTableOperation, IStemsRouter, IStemsRoutingEntry } from './routers/BaseRouter';
 import { bitForIndex, getSetBitIndexes, isDisjointMask, mergeMasks } from './utils/BitUtils';
 import type * as RDF from '@rdfjs/types';
-import { DelegatedPatternsFilter } from './filters/DelegatedPatternsFilter';
+import type { IBoundValues } from './filters/DelegatedPatternsFilter';
+import { boundValueKey, DelegatedPatternsFilter } from './filters/DelegatedPatternsFilter';
 import { DelegatedPatternsFilterIndex } from './filters/DelegatedPatternsFilterIndex';
+import { CompositeClaim } from './filters/CompositeClaim';
 import { KeysMergeBindingsContext } from '@comunica/context-entries';
 import type { StemsTimeseries, IStemsJoinState } from './StemsTimeseries';
 
 export class StemsControllerStream extends AsyncIterator<Bindings> {
+  /**
+   * Whether composite resources are attached to the base operators they cover as further indexes
+   * ('virtual sources'), instead of being operators of their own that the router offers as alternative
+   * routes. Attached, a probe looks a composite resource up when it visits one of the operators the
+   * resource covers, so no copy of it is routed to the resource and no route has to be split for it.
+   */
+  public static VIRTUAL_COMPOSITES = true;
+  /**
+   * Whether a split over a composite resource's block drops the copies its claim shows cannot produce
+   * anything (claim-directed routing, see claimDirectedSteps). Only applies to composite resources that
+   * are operators of their own, so not with VIRTUAL_COMPOSITES.
+   */
+  public static CLAIM_DIRECTED_ROUTING = true;
+  /**
+   * Whether a pass reads a composite resource operator until it has nothing ready, rather than one item
+   * like a base operator. On unless STEMS_DRAIN_COMPOSITES=0 (to measure what draining costs the base
+   * operators).
+   */
+  public static DRAIN_COMPOSITES = process.env.STEMS_DRAIN_COMPOSITES !== '0';
+  /**
+   * Claim-directed routing: copies not made because the composite resource cannot join the tuple, copies
+   * not made because the base route cannot complete its block, and tuples dropped for the latter reason
+   * after declining the composite resource earlier.
+   */
+  public nClaimSkippedComposite = 0;
+  public nClaimSkippedBase = 0;
+  public nClaimDroppedDeclined = 0;
   /**
    * The iterators performing the half-joins and producing triple pattern
    * matches
@@ -181,6 +210,9 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
     const opIndex = this.stemsIterators.length;
     this.stemsIterators.push(stemsOperatorStream);
     this.finishedReading.push(0);
+    for (const attach of this.baseTupleListeners) {
+      attach(stemsOperatorStream);
+    }
     this.timeseries?.addOperator(stemsOperatorStream, true);
 
     // Ensure that if the other streams are ended and we get a new stream the controller
@@ -190,6 +222,16 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
       this.readable = true;
     }
     this.listenTo(stemsOperatorStream, opIndex);
+
+    if (StemsControllerStream.VIRTUAL_COMPOSITES && stemsOperatorStream.isCompositeResource) {
+      // A virtual source: the base operators it covers look it up when probed, so it gets no routes of its
+      // own. Its own tuples are still read here and routed on like any tuple that has joined its entries
+      for (const covered of stemsOperatorStream.coveredOperators!) {
+        covered.attachedComposites.push(stemsOperatorStream);
+      }
+      return;
+    }
+
     const updatedTable = this.router.addOperator(
       this.routingTable,
       stemsOperatorStream,
@@ -232,6 +274,16 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
       // Mapping of operation index to operator index that represents it.
       // so operationToOperatorIndex[0] = 2, means operations[0] = operators[2]
       const operationToOperatorIndex: number[] = metadata.operationToOperatorIndex ?? [];
+      // A bound request answers the block only for the values of one variable it was sent with
+      const boundVariable: RDF.Variable | undefined = metadata.boundVariable;
+      const bound: IBoundValues | undefined = boundVariable === undefined ? undefined : {
+        variable: boundVariable.value,
+        values: new Set((<RDF.Term[]> metadata.boundValues ?? []).map(boundValueKey)),
+      };
+      // The variables a base operator has to bind to decide on a mapping when storing it
+      const decidingVariables: RDF.Term[] = boundVariable === undefined ?
+        anchorVariables :
+        [ ...anchorVariables, boundVariable ];
       const delegatedPatternsFilter = new DelegatedPatternsFilter(
           stemsOperatorStream.doneBitMask,
           stemsOperatorStream.operatorIndex,
@@ -243,7 +295,9 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
             }
             return sources;
           },
-          metadata.authoritativeDomain
+          metadata.authoritativeDomain,
+          stemsOperatorStream.takeTimestamp(),
+          bound,
       );
       
       // Constant anchors are decided once, here. In scope they are discharged and never
@@ -255,44 +309,108 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
         (anchor.termType === 'NamedNode' &&
           delegatedPatternsFilter.withinSubjectDomain(anchor.value)));
 
+      const filterOperators: StemsOperatorStream[] = [];
       if (constantAnchorsInScope) {
-        let operatorCoversAllAnchors = false;
-        for (const [ i, operatorIndex ] of operationToOperatorIndex.entries()) {
+        // Whether every covered base operator drops the block's later parts when storing them. Otherwise
+        // (a chain, where some pattern binds only part of the anchors) the controller drops the results
+        // holding such a part instead, once they bind all anchors
+        let everyOperatorFilters = true;
+        for (const operatorIndex of operationToOperatorIndex) {
           const coveredOperator = operatorIndex === -1 ? undefined : this.stemsIterators[operatorIndex];
           // TODO: How to deal with composite too?
           // Only base operators (covering a single operation) can be deduplicated this way:
           // a composite operator covering multiple operations is not fully replaced by this one.
           // TODO: Important for micro-benchmark!
           if (!coveredOperator || coveredOperator.operations.length !== 1) {
+            everyOperatorFilters = false;
             continue;
           }
 
-
-          if (anchorVariables.every(
+          if (decidingVariables.every(
             (variable: RDF.Term) => coveredOperator.variables.some(
               (variableInner) => variable.equals(variableInner))
           )){
-            // Only add filters to operators where all
-            // anchorVariables can be satisfied by a produced binding
+            // Only add filters to operators where all anchor variables, and the bound variable of a
+            // bound request, can be satisfied by a produced binding
             coveredOperator.addDelegatedPatternFilter(
               delegatedPatternsFilter
             );
-            operatorCoversAllAnchors = true;
+            filterOperators.push(coveredOperator);
+          } else {
+            everyOperatorFilters = false;
           }
         }
 
-        if (!operatorCoversAllAnchors){
+        if (!everyOperatorFilters){
           this.delegatedPatternsFilters.add(delegatedPatternsFilter);
         }
       }
+
+      stemsOperatorStream.claim ??= new CompositeClaim();
+      stemsOperatorStream.claim.addDomain(
+        metadata.authoritativeDomain,
+        anchorVariables.map(anchor => anchor.value),
+        constantAnchorsInScope,
+        filterOperators,
+        delegatedPatternsFilter.registeredAt,
+        bound,
+      );
     }
+  }
+
+  /**
+   * For the base operator holding the most tuples binding the named variable, how many of its tuples bind
+   * it to one of the given values (keyed by boundValueKey), and how many it holds in total. The share
+   * estimates how selective binding the variable to those values is.
+   */
+  /**
+   * Calls the listener with every tuple a base operator (not a composite resource) accepted by the
+   * selection has stored and stores from now on, for the operators there are and those added later.
+   */
+  public onBaseTuples(select: (operator: StemsOperatorStream) => boolean, listener: (item: Bindings) => void): void {
+    const attach = (operator: StemsOperatorStream): void => {
+      if (!operator.isCompositeResource && select(operator)) {
+        operator.forEachStoredTuple(listener);
+        operator.storedListeners.push(listener);
+      }
+    };
+    for (const operator of this.stemsIterators) {
+      attach(operator);
+    }
+    this.baseTupleListeners.push(attach);
+  }
+
+  private readonly baseTupleListeners: ((operator: StemsOperatorStream) => void)[] = [];
+
+  public valueSelectivity(variable: string, values: Set<string>): { matching: number; total: number } {
+    let best = { matching: 0, total: 0 };
+    for (const operator of this.stemsIterators) {
+      if (operator.isCompositeResource) {
+        continue;
+      }
+      const counts = operator.countTuplesWithValues(variable, values);
+      if (counts !== undefined && counts.total > best.total) {
+        best = counts;
+      }
+    }
+    return best;
   }
 
   public override _end(): void {
     if (!this.loggedEndEvent && this.timeseries) {
       const finalStatistics = this.buildStatistics();
       finalStatistics.timeToUpdateRouting = this.timeUpdatingRouting;
+      if (StemsControllerStream.CLAIM_DIRECTED_ROUTING && !StemsControllerStream.VIRTUAL_COMPOSITES) {
+        (<Record<string, unknown>> <unknown> finalStatistics).claimDirectedRouting = {
+          skippedComposite: this.nClaimSkippedComposite,
+          skippedBase: this.nClaimSkippedBase,
+          droppedDeclined: this.nClaimDroppedDeclined,
+        };
+      }
       this.timeseries.finish(this.joinState(), finalStatistics);
+      if (process.env.STEMS_TIMESERIES_LOG === '1') {
+        process.stderr.write(`[stems-timeseries] ${JSON.stringify(this.timeseries.statistics)}\n`);
+      }
       // Without indentation: it puts every number on a line of its own, several times the size
       this.logger?.debug(JSON.stringify(this.timeseries.statistics), this.logContext);
       this.loggedEndEvent = true;
@@ -312,62 +430,81 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
     }
   }
 
+  /**
+   * The operators in the order a pass reads them: composite operators first. A composite's tuples
+   * already cover several join entries, so reading them early lets results come from the composite
+   * instead of being rebuilt from base tuples (and then pruned as already covered).
+   */
+  private operatorsInReadOrder(): StemsOperatorStream[] {
+    return [
+      ...this.stemsIterators.filter(operator => operator.isCompositeResource),
+      ...this.stemsIterators.filter(operator => !operator.isCompositeResource),
+    ];
+  }
+
   private readOperators(): null | Bindings {
     while (true) {
       let item: Bindings | null = null;
       let producedResults = false;
-      for (const eddieIterator of this.stemsIterators) {
-        item = eddieIterator.read();
-        if (item === null) {
-          continue;
-        }
-        // console.log((<Bindings>item).getContext())
-        this.bindingsSinceUpdate++;
-        this.bindingsTotal++;
-
-        producedResults = true;
-
-        const partialResultMetadata = item.getContextEntry(stemsContextKeys.stemsMetadata)!;
-        const nextRoutes = this.routingTable[partialResultMetadata.done];
-
-        // Filter before returning, as complete results could also need to
-        // be filtered to prevent duplicates
-        if (this.delegatedPatternsFilters.shouldFilter(
-          item,
-          partialResultMetadata.done,
-          partialResultMetadata.crMask,
-        )) {
-          continue;
-        }
-
-        // All done bits equal to 1 (terminal state)
-        if (nextRoutes === undefined || nextRoutes.length === 0) {
-          this.resultsTotal++;
-          return item;
-        }
-
-        // Fast-path: When only a single route exists (e.g. pure base execution without CRs)
-        if (nextRoutes.length === 1 && partialResultMetadata.pendingCrIndex === undefined) {
-          const route = nextRoutes[0];
-          if (route.length > 0) {
-            const nextStep = route[0];
-            this.stemsIterators[nextStep.next].push({
-              item,
-              joinVars: nextStep.joinVars,
-            });
+      for (const eddieIterator of this.operatorsInReadOrder()) {
+        // A base operator gives one item per pass; a composite operator is read until it has nothing
+        // ready, so its tuples never wait behind base tuples. Inside this loop, `continue` moves on to the
+        // next operator for a base operator, and to the next item of the same operator for a composite.
+        const drain = StemsControllerStream.DRAIN_COMPOSITES && eddieIterator.isCompositeResource;
+        for (let first = true; first || drain; first = false) {
+          item = eddieIterator.read();
+          if (item === null) {
+            break;
           }
-        } else {
-          this.routeAlternatives(item, partialResultMetadata, nextRoutes);
-        }
+          // console.log((<Bindings>item).getContext())
+          this.bindingsSinceUpdate++;
+          this.bindingsTotal++;
 
-        if (this.bindingsSinceUpdate >= this.routingUpdateFrequency) {
-          const start = performance.now();
-          this.routingTable = this.router.updateRouteTable(this.stemsIterators, this.routingTable);
-          const end = performance.now();
-          this.timeUpdatingRouting += end - start;
-          this.timeseries?.endInterval(this.joinState(), end - start);
+          producedResults = true;
 
-          this.bindingsSinceUpdate = 0;
+          const partialResultMetadata = item.getContextEntry(stemsContextKeys.stemsMetadata)!;
+          const nextRoutes = this.routingTable[partialResultMetadata.done];
+
+          // Filter before returning, as complete results could also need to
+          // be filtered to prevent duplicates
+          if (this.delegatedPatternsFilters.size > 0 && this.delegatedPatternsFilters.shouldFilter(
+            item,
+            partialResultMetadata.done,
+            partialResultMetadata.crMask,
+            partialResultMetadata.partTimestamps ?? [],
+          )) {
+            continue;
+          }
+
+          // All done bits equal to 1 (terminal state)
+          if (nextRoutes === undefined || nextRoutes.length === 0) {
+            this.resultsTotal++;
+            return item;
+          }
+
+          // Fast-path: When only a single route exists (e.g. pure base execution without CRs)
+          if (nextRoutes.length === 1 && partialResultMetadata.pendingCrIndex === undefined) {
+            const route = nextRoutes[0];
+            if (route.length > 0) {
+              const nextStep = route[0];
+              this.stemsIterators[nextStep.next].push({
+                item,
+                joinVars: nextStep.joinVars,
+              });
+            }
+          } else {
+            this.routeAlternatives(item, partialResultMetadata, nextRoutes);
+          }
+
+          if (this.bindingsSinceUpdate >= this.routingUpdateFrequency) {
+            const start = performance.now();
+            this.routingTable = this.router.updateRouteTable(this.stemsIterators, this.routingTable);
+            const end = performance.now();
+            this.timeUpdatingRouting += end - start;
+            this.timeseries?.endInterval(this.joinState(), end - start);
+
+            this.bindingsSinceUpdate = 0;
+          }
         }
       }
 
@@ -422,9 +559,9 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
       }
     }
 
-    const steps: IStemsRoutingEntry[] = [];
-    let targetsMask = 0;
-    let multipleTargets = false;
+    let steps: IStemsRoutingEntry[] = [];
+    // Per step, the CR its copy is for, undefined for the base route
+    let stepCrs: (number | undefined)[] = [];
     let offeredCrMask = 0;
     for (const route of nextRoutes) {
       if (route.length === 0) {
@@ -452,6 +589,23 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
         offeredCrMask = mergeMasks(offeredCrMask, bitForIndex(stepCrIndex));
       }
       steps.push(step);
+      stepCrs.push(step.crIndex);
+    }
+
+    if (StemsControllerStream.CLAIM_DIRECTED_ROUTING) {
+      const kept = this.claimDirectedSteps(item, metadata, stepCrs, offeredCrMask);
+      if (kept === undefined) {
+        return;
+      }
+      if (kept.length < steps.length) {
+        steps = kept.map(i => steps[i]);
+        stepCrs = kept.map(i => stepCrs[i]);
+      }
+    }
+
+    let targetsMask = 0;
+    let multipleTargets = false;
+    for (const step of steps) {
       const targetBit = bitForIndex(step.next);
       multipleTargets ||= targetsMask !== 0 && isDisjointMask(targetsMask, targetBit);
       targetsMask = mergeMasks(targetsMask, targetBit);
@@ -481,6 +635,89 @@ export class StemsControllerStream extends AsyncIterator<Bindings> {
         joinVars: step.joinVars,
       });
     }
+  }
+
+  /**
+   * Claim-directed routing: of the copies a split would make (one per step, for the CR in stepCrs or for
+   * the base route when undefined), the indexes of those that can still produce a result, or undefined
+   * when the tuple itself cannot.
+   * - The copy for a CR is not made when, by its claim, the CR holds no tuple this one can join.
+   * - A copy completes the block of every CR it declines over the base operators: the base copy declines
+   *   all CRs offered here, the copy for CR k those offered with a lower index. It is not made when
+   *   baseCanComplete shows that cannot be done for one of them.
+   * - For the same reason, a tuple that declined such a CR earlier is dropped.
+   */
+  protected claimDirectedSteps(
+    item: Bindings,
+    metadata: IStemsBindingsMetadata,
+    stepCrs: (number | undefined)[],
+    offeredCrMask: number,
+  ): number[] | undefined {
+    for (const crIndex of getSetBitIndexes(metadata.declinedCrMask ?? 0)) {
+      if (!this.baseCanComplete(item, metadata.done, this.stemsIterators[crIndex])) {
+        this.nClaimDroppedDeclined++;
+        return undefined;
+      }
+    }
+    let blockedMask = 0;
+    for (const crIndex of getSetBitIndexes(offeredCrMask)) {
+      if (!this.baseCanComplete(item, metadata.done, this.stemsIterators[crIndex])) {
+        blockedMask = mergeMasks(blockedMask, bitForIndex(crIndex));
+      }
+    }
+    const kept: number[] = [];
+    for (const [ i, crIndex ] of stepCrs.entries()) {
+      if (crIndex === undefined) {
+        if (blockedMask !== 0) {
+          this.nClaimSkippedBase++;
+          continue;
+        }
+      } else {
+        const claim = this.stemsIterators[crIndex].claim;
+        if (claim && !claim.canJoin(item)) {
+          this.nClaimSkippedComposite++;
+          continue;
+        }
+        if (!isDisjointMask(blockedMask, bitForIndex(crIndex) - 1)) {
+          this.nClaimSkippedBase++;
+          continue;
+        }
+      }
+      kept.push(i);
+    }
+    return kept;
+  }
+
+  /**
+   * Whether a tuple never joining the given CR can still complete the CR's block. Only a negative answer
+   * is certain, and it needs all of the following:
+   * - the tuple binds every anchor of the block within one domain of the CR whose filters are registered,
+   *   so a mapping completing the block within that domain is dropped from then on;
+   * - no other CR that could still join the tuple covers part of the block, as its tuples are not filtered;
+   * - one of the base operators that drops them on insertion, and that the tuple has yet to join, holds no
+   *   tuple for these anchors. Such a tuple was stored before the filter was, and the CR's tuple for it may
+   *   then have been pruned as already covered (see StemsOperatorStream#isCoveredByProducedBaseTuples).
+   */
+  protected baseCanComplete(item: Bindings, done: number, cr: StemsOperatorStream): boolean {
+    const claim = cr.claim;
+    const operators = claim?.baseFilterOperators;
+    if (!claim || operators === undefined || claim.filteredDomainOfAll(item) === undefined) {
+      return true;
+    }
+    for (const other of this.stemsIterators) {
+      if (other !== cr && other.isCompositeResource &&
+        !isDisjointMask(other.doneBitMask, cr.doneBitMask) && isDisjointMask(other.doneBitMask, done) &&
+        (!other.claim || other.claim.canJoin(item))) {
+        return true;
+      }
+    }
+    // Without an operator dropping the block's parts when storing them, the base operators complete it
+    // within the domain from parts stored before the claim was registered, which this does not track
+    if (operators.length === 0) {
+      return true;
+    }
+    return operators.every(operator => !isDisjointMask(done, operator.doneBitMask) ||
+      operator.mayHoldTupleOn(item, claim.anchorVars!));
   }
 
   /**
@@ -693,6 +930,12 @@ export interface IStemsBindingsMetadata {
    * Arrival timestamp from TimestampGenerator of the original source tuple that initiated this result.
    */
   timestamp: number;
+  /**
+   * Per join entry (by operator index) this result has joined, the timestamp of the stored tuple it
+   * joined for it. A composite resource's tuple counts for every join entry it covers. Used to decide
+   * which route produces a claimed block's solution (see DelegatedPatternsFilter#registeredAt).
+   */
+  partTimestamps?: number[];
   /**
    * Order of operator indexes visited during the evaluation of this intermediate result.
    */

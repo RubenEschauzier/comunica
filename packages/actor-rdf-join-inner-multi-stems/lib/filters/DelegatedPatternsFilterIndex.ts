@@ -13,10 +13,10 @@ interface IFilterGroup {
   anchorVars: string[];
   filters: DelegatedPatternsFilter[];
   /**
-   * The first filter registered for each domain. A second filter for the same domain would decide
-   * every mapping the same way, so it is never needed for a lookup.
+   * The filters registered for each domain. Several only for bound requests, each claiming the values
+   * it was sent with, or for one domain registered twice, where the first decides first.
    */
-  byDomain: Map<string, DelegatedPatternsFilter>;
+  byDomain: Map<string, DelegatedPatternsFilter[]>;
   /**
    * The distinct lengths of the domains.
    */
@@ -62,7 +62,7 @@ export class DelegatedPatternsFilterIndex implements IDelegatedPatterns {
   }
 
   public add(filter: DelegatedPatternsFilter): void {
-    const key = `${filter.ownerBit}|${filter.blockMask}|${filter.anchorVars.join(' ')}`;
+    const key = `${filter.ownerBit}|${filter.blockMask}|${filter.anchorVars.join(' ')}|${filter.bound?.variable ?? ''}`;
     let group = this.groups.get(key);
     if (!group) {
       group = {
@@ -77,8 +77,11 @@ export class DelegatedPatternsFilterIndex implements IDelegatedPatterns {
       this.groupList.push(group);
     }
     group.filters.push(filter);
-    if (!group.byDomain.has(filter.subjectDomain)) {
-      group.byDomain.set(filter.subjectDomain, filter);
+    const sameDomain = group.byDomain.get(filter.subjectDomain);
+    if (sameDomain) {
+      sameDomain.push(filter);
+    } else {
+      group.byDomain.set(filter.subjectDomain, [ filter ]);
       if (!group.lengths.includes(filter.subjectDomain.length)) {
         group.lengths.push(filter.subjectDomain.length);
       }
@@ -86,7 +89,7 @@ export class DelegatedPatternsFilterIndex implements IDelegatedPatterns {
     this.filterCount++;
   }
 
-  public shouldFilter(binding: Bindings, doneMask: number, crMask: number): boolean {
+  public shouldFilter(binding: Bindings, doneMask: number, crMask: number, partTimestamps?: number[]): boolean {
     for (const group of this.groupList) {
       // The masks are the same for every filter of the group, so they are tested once for all of them
       if (!isDisjointMask(crMask, group.ownerBit) || isDisjointMask(doneMask, group.blockMask)) {
@@ -94,23 +97,29 @@ export class DelegatedPatternsFilterIndex implements IDelegatedPatterns {
       }
       if (group.filters.length <= DelegatedPatternsFilterIndex.SCAN_THRESHOLD) {
         for (const filter of group.filters) {
-          if (filter.shouldFilter(binding, doneMask, crMask)) {
+          if (filter.shouldFilter(binding, doneMask, crMask, partTimestamps)) {
             return true;
           }
         }
         continue;
       }
-      if (this.groupShouldFilter(group, binding, doneMask, crMask)) {
+      if (this.groupShouldFilter(group, binding, doneMask, crMask, partTimestamps)) {
         return true;
       }
     }
     return false;
   }
 
-  protected groupShouldFilter(group: IFilterGroup, binding: Bindings, doneMask: number, crMask: number): boolean {
+  protected groupShouldFilter(
+    group: IFilterGroup,
+    binding: Bindings,
+    doneMask: number,
+    crMask: number,
+    partTimestamps?: number[],
+  ): boolean {
     // Without variable anchors, every filter of the group claims every mapping the masks let through
     if (group.anchorVars.length === 0) {
-      return group.filters[0].shouldFilter(binding, doneMask, crMask);
+      return group.filters.some(filter => filter.shouldFilter(binding, doneMask, crMask, partTimestamps));
     }
 
     // A filter only claims a mapping whose IRI anchors are all in its domain, and whose source documents
@@ -138,22 +147,22 @@ export class DelegatedPatternsFilterIndex implements IDelegatedPatterns {
 
     if (group.lengths.length <= DelegatedPatternsFilterIndex.MAX_LENGTH_LOOKUPS) {
       for (const length of group.lengths) {
-        if (length <= probe.length && this.claims(group, probe.slice(0, length), binding, doneMask, crMask)) {
+        if (length <= probe.length && this.claims(group, probe.slice(0, length), binding, doneMask, crMask, partTimestamps)) {
           return true;
         }
       }
       return false;
     }
 
-    if (this.claims(group, probe, binding, doneMask, crMask)) {
+    if (this.claims(group, probe, binding, doneMask, crMask, partTimestamps)) {
       return true;
     }
     for (let i = 0; i < probe.length; i++) {
       const char = probe.charCodeAt(i);
       // `/`, `#` and `?`: a domain ends right before one, or, ending on a separator itself, on it
       if ((char === 47 || char === 35 || char === 63) &&
-        (this.claims(group, probe.slice(0, i), binding, doneMask, crMask) ||
-          this.claims(group, probe.slice(0, i + 1), binding, doneMask, crMask))) {
+        (this.claims(group, probe.slice(0, i), binding, doneMask, crMask, partTimestamps) ||
+          this.claims(group, probe.slice(0, i + 1), binding, doneMask, crMask, partTimestamps))) {
         return true;
       }
     }
@@ -163,8 +172,16 @@ export class DelegatedPatternsFilterIndex implements IDelegatedPatterns {
   /**
    * Whether the filter for this domain, if there is one, claims the mapping.
    */
-  protected claims(group: IFilterGroup, domain: string, binding: Bindings, doneMask: number, crMask: number): boolean {
-    const filter = group.byDomain.get(domain);
-    return filter !== undefined && filter.shouldFilter(binding, doneMask, crMask);
+  protected claims(
+    group: IFilterGroup,
+    domain: string,
+    binding: Bindings,
+    doneMask: number,
+    crMask: number,
+    partTimestamps?: number[],
+  ): boolean {
+    const filters = group.byDomain.get(domain);
+    return filters !== undefined &&
+      filters.some(filter => filter.shouldFilter(binding, doneMask, crMask, partTimestamps));
   }
 }

@@ -6,9 +6,10 @@ import type * as RDF from '@rdfjs/types';
 import { BufferedIterator } from 'asynciterator';
 import type { IStemsBindingsMetadata, ITimestampGenerator } from './StemsControllerStream';
 import { stemsContextKeys } from './StemsControllerStream';
-import { bitForIndex, mergeMasks } from './utils/BitUtils';
-import { DelegatedPatternsFilter } from './filters/DelegatedPatternsFilter';
+import { bitForIndex, getSetBitIndexes, isDisjointMask, mergeMasks } from './utils/BitUtils';
+import { boundValueKey, DelegatedPatternsFilter } from './filters/DelegatedPatternsFilter';
 import { DelegatedPatternsFilterIndex } from './filters/DelegatedPatternsFilterIndex';
+import type { CompositeClaim } from './filters/CompositeClaim';
 
 /**
  * We may want to implement AMJoin, which keeps track of a bitvector table to quickly determine join failures,
@@ -31,6 +32,16 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
    * One index per join variable combination, in the order of joinVariables.
    */
   private readonly keyIndexes: IKeyIndex[];
+  /**
+   * Per variable asked about by countTuplesWithValues, how many stored tuples bind it to each value (by
+   * boundValueKey) and how many bind it at all. Built on the first question and kept up to date as tuples are
+   * stored, so that a question costs one lookup per value rather than a pass over every tuple.
+   */
+  private readonly valueCounts = new Map<string, { counts: Map<string, number>; total: number }>();
+  /**
+   * Called with every tuple this operator stores (see StemsControllerStream.onBaseTuples).
+   */
+  public readonly storedListeners: ((item: Bindings) => void)[] = [];
   /**
    * The index that partitions the produced tuples most finely, i.e. the one whose key covers the
    * most variables.
@@ -94,6 +105,12 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
    */
   public nPrunedAsAlreadyCovered = 0;
   /**
+   * For a composite resource attached to base operators: how many probes looked it up there, and how
+   * many results it gave them.
+   */
+  public nAttachedProbes = 0;
+  public nAttachedMatches = 0;
+  /**
    * Whether the source has stopped producing items, by ending or by being destroyed
    */
   private sourceFinished = false;
@@ -126,7 +143,21 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
   private match: Bindings | null = null;
   private matchMetadata: IStemsBindingsMetadata | null = null;
   private matches: Bindings[] = [];
+  /**
+   * The operator each of `matches` was stored by: this operator, or a composite resource attached to
+   * it (see attachedComposites). Undefined when every match is this operator's own.
+   */
+  private matchOwners: StemsOperatorStream[] | undefined;
   private matchIdx = 0;
+
+  /**
+   * Composite resources answering, among others, this operator's join entry, attached to it as
+   * further indexes rather than routed to as operators of their own (a 'virtual source'). A probe
+   * arriving here looks them up as well, provided it has joined none of their join entries yet, and
+   * a match from one completes all of that resource's join entries at once. As the probe visits this
+   * operator anyway, a composite resource then costs a lookup, not a copy of the probe routed to it.
+   */
+  public readonly attachedComposites: StemsOperatorStream[] = [];
 
   /**
    * The base operators whose join entries this operator covers, when it is a composite resource.
@@ -134,6 +165,12 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
    * operator is attached, since that is where the operator list this indexes into lives.
    */
   public coveredOperators: StemsOperatorStream[] | undefined;
+
+  /**
+   * What this operator claims, when it is a composite resource registered with an authoritative domain.
+   * Assigned by StemsControllerStream#addDelegatedBlock.
+   */
+  public claim: CompositeClaim | undefined;
 
   /**
    * If this operator covers multiple join entries in the execution
@@ -152,6 +189,11 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
 
   protected readonly delegatedPatternFilters = new DelegatedPatternsFilterIndex();
 
+  /**
+   * The join entries this operator's tuples complete, by operator index.
+   */
+  private readonly doneIndexes: number[];
+
   public constructor(
     sourceIterator: BindingsStream,
     timestampGenerator: ITimestampGenerator,
@@ -169,6 +211,7 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
 
     this.operations = operations;
     this.doneBitMask = doneBitMask;
+    this.doneIndexes = getSetBitIndexes(doneBitMask);
     this.variables = variables;
     this.namedNodes = namedNodes;
     this.joinVariables = StemsOperatorStream.normalizeJoinVariables(joinVariables);
@@ -264,6 +307,40 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
       }
       bucket.push(item);
     }
+    for (const [ variable, entry ] of this.valueCounts) {
+      StemsOperatorStream.countValue(entry, item, variable);
+    }
+    for (const listener of this.storedListeners) {
+      listener(item);
+    }
+  }
+
+  /**
+   * Calls the callback with every tuple stored so far, once each.
+   */
+  public forEachStoredTuple(callback: (item: Bindings) => void): void {
+    const index = this.keyIndexes[0];
+    if (index === undefined) {
+      this.cartesianList.forEach(callback);
+      return;
+    }
+    for (const bucket of index.buckets.values()) {
+      bucket.forEach(callback);
+    }
+    index.unbound.forEach(callback);
+  }
+
+  private static countValue(
+    entry: { counts: Map<string, number>; total: number },
+    item: Bindings,
+    variable: string,
+  ): void {
+    const term = item.get(variable);
+    if (term !== undefined) {
+      const key = boundValueKey(term);
+      entry.counts.set(key, (entry.counts.get(key) ?? 0) + 1);
+      entry.total++;
+    }
   }
 
   /**
@@ -290,6 +367,40 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
     return [ ...index.buckets.values(), index.unbound ].flat();
   }
 
+  /**
+   * The stored tuples of this composite resource a probe can join with, when it is looked up as an
+   * index attached to a base operator. The probe joins on every variable of this resource it binds.
+   */
+  public candidatesForAttachedProbe(item: Bindings): Bindings[] {
+    const joinVars = this.variables.filter(variable => item.has(variable));
+    if (joinVars.length === 0) {
+      return this.canBeCartesian ? this.cartesianList : [];
+    }
+    return this.candidatesFor(item, joinVars);
+  }
+
+  /**
+   * Whether this operator may store a tuple agreeing with the binding on the named variables, which the
+   * binding binds. Only a negative answer is certain: it is looked up in an index over some of those
+   * variables, and without one this answers true.
+   */
+  public mayHoldTupleOn(binding: Bindings, names: string[]): boolean {
+    for (const index of this.keyIndexes) {
+      if (index.names.length === 0 || !index.names.every(name => names.includes(name))) {
+        continue;
+      }
+      if (index.unbound.length > 0) {
+        return true;
+      }
+      const bucket = index.buckets.get(this.funHash(binding, index.variables));
+      return bucket !== undefined && bucket.some(candidate => index.variables.every((variable) => {
+        const term = candidate.get(variable);
+        return term !== undefined && term.equals(binding.get(variable)!);
+      }));
+    }
+    return true;
+  }
+
   private probeIndexesFor(joinVars: RDF.Variable[]): IKeyIndex[] {
     const names = joinVars.map(variable => variable.value);
     const key = StemsOperatorStream.combinationKey(names);
@@ -305,28 +416,32 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
   }
 
   /**
-   * Whether every operator this composite resource covers has already produced the part of the
-   * given binding that falls within that operator's own variables.
+   * Whether the base operators produce this composite resource tuple's solution of the block, so that
+   * the tuple itself has to be dropped: every operator it covers stored the part of it falling within
+   * that operator's variables before the claim of the tuple's domain was registered. Exactly those
+   * solutions escape the claim's filters (see DelegatedPatternsFilter#registeredAt), so every solution
+   * of the block is produced by one route.
    */
   protected isCoveredByProducedBaseTuples(binding: Bindings): boolean {
     if (this.coveredOperators === undefined || this.coveredOperators.length === 0) {
       return false;
     }
-    return this.coveredOperators.every(operator => operator.hasProducedBinding(binding));
+    const before = this.claim?.registrationOf(binding) ?? Number.POSITIVE_INFINITY;
+    return this.coveredOperators.every(operator => operator.hasProducedBinding(binding, before));
   }
 
   /**
-   * Whether this operator has already produced a tuple agreeing with the given binding on every
-   * one of this operator's variables.
+   * Whether this operator has produced a tuple agreeing with the given binding on every one of this
+   * operator's variables, and stored it with a timestamp below the given one.
    *
    * A hash hit only establishes agreement on the hashed key, so the bucket it lands in still has
    * to be verified against this operator's full variable list.
    */
-  public hasProducedBinding(binding: Bindings): boolean {
+  public hasProducedBinding(binding: Bindings, before = Number.POSITIVE_INFINITY): boolean {
     // Without a join variable there is no hash key to look under, so fall back to the cartesian
     // bucket, which holds every produced tuple when the component has a cartesian product
     if (this.mostSelectiveKeyIndex === undefined) {
-      return this.canBeCartesian && this.agreesOnVariables(this.cartesianList, binding);
+      return this.canBeCartesian && this.agreesOnVariables(this.cartesianList, binding, before);
     }
     // Agreeing requires both to bind every variable of this operator, so neither a binding that
     // leaves a key variable unbound nor a tuple stored as unbound can agree
@@ -338,11 +453,47 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
     if (bucket === undefined) {
       return false;
     }
-    return this.agreesOnVariables(bucket, binding);
+    return this.agreesOnVariables(bucket, binding, before);
   }
 
-  private agreesOnVariables(candidates: Bindings[], binding: Bindings): boolean {
-    return candidates.some(candidate => this.variables.every((variable) => {
+  /**
+   * How many of the tuples this operator stored bind the variable to one of the given values (keyed by
+   * boundValueKey), and how many bind it at all. Undefined when no index is over the variable alone.
+   */
+  public countTuplesWithValues(variable: string, values: Set<string>): { matching: number; total: number } | undefined {
+    const index = this.keyIndexes.find(candidate => candidate.names.length === 1 && candidate.names[0] === variable);
+    if (index === undefined) {
+      return undefined;
+    }
+    let entry = this.valueCounts.get(variable);
+    if (entry === undefined) {
+      entry = { counts: new Map(), total: 0 };
+      for (const bucket of index.buckets.values()) {
+        for (const tuple of bucket) {
+          StemsOperatorStream.countValue(entry, tuple, variable);
+        }
+      }
+      this.valueCounts.set(variable, entry);
+    }
+    let matching = 0;
+    for (const value of values) {
+      matching += entry.counts.get(value) ?? 0;
+    }
+    const total = entry.total;
+    return { matching, total };
+  }
+
+  /**
+   * Takes a timestamp, so that every tuple stored from now on has a larger one than every tuple stored
+   * so far.
+   */
+  public takeTimestamp(): number {
+    return this.timestampGenerator.next();
+  }
+
+  private agreesOnVariables(candidates: Bindings[], binding: Bindings, before: number): boolean {
+    return candidates.some(candidate => candidate.getContextEntry(stemsContextKeys.stemsMetadata)!.timestamp < before &&
+      this.variables.every((variable) => {
       const candidateTerm = candidate.get(variable);
       const bindingTerm = binding.get(variable);
       return candidateTerm !== undefined && bindingTerm !== undefined && candidateTerm.equals(bindingTerm);
@@ -418,6 +569,7 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
       }
 
       while (this.matchIdx < this.matches.length) {
+        const owner = this.matchOwners ? this.matchOwners[this.matchIdx] : this;
         const item = this.matches[this.matchIdx++];
         const itemMetadata = item.getContextEntry(stemsContextKeys.stemsMetadata)!;
         // Const matchMetadata = this.match!.getContextEntry(eddiesContextKeys.eddiesMetadata)!;
@@ -439,16 +591,24 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
           // set a bit entry to 1, this prevents extra work copying the object. Furthmore
           // as we throw away the intermediate results, mutating the metadata is not a problem
           // as we will never try to access it to get the previous metadata state.
+          // A match from an attached composite resource completes all of its join entries. The order records
+          // the operator visited, which is the one holding the selectivities the statistics trace back
           const copy: IStemsBindingsMetadata = { ...this.matchMetadata! };
-          copy.done = mergeMasks(copy.done, this.doneBitMask);
+          copy.done = mergeMasks(copy.done, owner.doneBitMask);
           copy.order = [ ...copy.order, this.operatorIndex ];
+          const partTimestamps = copy.partTimestamps ? copy.partTimestamps.slice() : [];
+          for (const index of owner.doneIndexes) {
+            partTimestamps[index] = itemMetadata.timestamp;
+          }
+          copy.partTimestamps = partTimestamps;
 
-          if (this.isCompositeResource) {
-            copy.crMask = mergeMasks(copy.crMask, bitForIndex(this.operatorIndex));
-            copy.lastCrIndex = this.operatorIndex;
-            if (copy.pendingCrIndex === this.operatorIndex) {
+          if (owner.isCompositeResource) {
+            copy.crMask = mergeMasks(copy.crMask, bitForIndex(owner.operatorIndex));
+            copy.lastCrIndex = owner.operatorIndex;
+            if (copy.pendingCrIndex === owner.operatorIndex) {
               copy.pendingCrIndex = undefined;
             }
+            owner.nAttachedMatches++;
           }
 
           result = result.setContextEntry(stemsContextKeys.stemsMetadata, copy);
@@ -506,9 +666,15 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
 
         this.nProduced++;
 
+        const timestamp = this.timestampGenerator.next();
+        const partTimestamps: number[] = [];
+        for (const index of this.doneIndexes) {
+          partTimestamps[index] = timestamp;
+        }
         const itemMetadata: IStemsBindingsMetadata = {
           done: this.doneBitMask,
-          timestamp: this.timestampGenerator.next(),
+          timestamp,
+          partTimestamps,
           order: [ this.operatorIndex ],
           crMask,
           lastCrIndex: this.isCompositeResource ? this.operatorIndex : undefined,
@@ -534,6 +700,27 @@ export class StemsOperatorStream extends BufferedIterator<Bindings> {
         this.matches = this.candidatesFor(item, joinVars);
       } else {
         this.matches = this.cartesianList;
+      }
+      this.matchOwners = undefined;
+      // The attached composite resources this probe may still join: those none of whose join entries
+      // it has joined yet. Joining one of them, or this operator, excludes the others it overlaps.
+      for (const composite of this.attachedComposites) {
+        if (!isDisjointMask(this.matchMetadata.done, composite.doneBitMask)) {
+          continue;
+        }
+        composite.nAttachedProbes++;
+        const extra = composite.candidatesForAttachedProbe(item);
+        if (extra.length === 0) {
+          continue;
+        }
+        if (this.matchOwners === undefined) {
+          this.matchOwners = this.matches.map(() => this);
+          this.matches = [ ...this.matches ];
+        }
+        for (const candidate of extra) {
+          this.matches.push(candidate);
+          this.matchOwners.push(composite);
+        }
       }
 
       // Update selectivities in counter

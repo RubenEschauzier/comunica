@@ -154,14 +154,15 @@ export class ActorRdfJoinMultiStems extends ActorRdfJoin<IActorRdfJoinMultiStems
       // each gets its own statistics, holding the operations it covers so that they can be matched
       // back to the part of the query they describe
       let timeseries: StemsTimeseries | undefined;
-      if (componentStatistics && !skipLog) {
+      // STEMS_TIMESERIES_LOG=1 records it without statistics being asked for, and writes it to stderr at the end
+      if ((componentStatistics || process.env.STEMS_TIMESERIES_LOG === '1') && !skipLog) {
         timeseries = new StemsTimeseries(
           connectedComponentEntries.map(entry => this.operationToSparql(entry.operation)),
           operations => this.operationToSparql(operations.length === 1 ?
             operations[0] :
             this.statisticsAlgebraFactory.createJoin(operations)),
         );
-        componentStatistics.push(timeseries.statistics);
+        componentStatistics?.push(timeseries.statistics);
       }
 
       let logContext: Record<string, any> | undefined;

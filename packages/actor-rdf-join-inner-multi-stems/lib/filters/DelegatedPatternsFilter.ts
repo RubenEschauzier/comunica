@@ -1,5 +1,6 @@
 import { Bindings } from "@comunica/utils-bindings-factory";
-import { bitForIndex, isDisjointMask } from "../utils/BitUtils";
+import type * as RDF from "@rdfjs/types";
+import { bitForIndex, getSetBitIndexes, isDisjointMask } from "../utils/BitUtils";
 
 /**
  * Characters that may follow a subject domain without the term leaving it: a path
@@ -41,6 +42,26 @@ export function isWithinDomain(
   return boundary === CHAR_SLASH || boundary === CHAR_HASH || boundary === CHAR_QUESTION;
 }
 
+/**
+ * The key a bound value is compared under: the term itself, so that equal IRIs or literals match and
+ * different term types never do.
+ */
+export function boundValueKey(term: RDF.Term): string {
+  if (term.termType === 'Literal') {
+    return `L|${term.value}|${term.datatype.value}|${term.language}`;
+  }
+  return `${term.termType}|${term.value}`;
+}
+
+/**
+ * A bound composite request: the composite resource answered its block only for the mappings binding
+ * the variable to one of the values sent with the request.
+ */
+export interface IBoundValues {
+  variable: string;
+  values: Set<string>;
+}
+
 export interface IDelegatedPatterns {
   // /**
   //  * Routing bits mask of all operators covered by the delegated
@@ -68,7 +89,7 @@ export interface IDelegatedPatterns {
   //  * The domains (selectors)
   //  */
   // domains: IParsedUri[];
-  shouldFilter: (binding: Bindings, doneMask: number, crMask: number) => boolean;
+  shouldFilter: (binding: Bindings, doneMask: number, crMask: number, partTimestamps?: number[]) => boolean;
 }
 
 
@@ -84,24 +105,47 @@ export class DelegatedPatternsFilter implements IDelegatedPatterns {
    */
   private readonly subjectDomainIsDelimited: boolean;
 
-  // Readable so that DelegatedPatternsFilterIndex can group filters that differ in their domain alone
+  /**
+   * The join entries of the block, by operator index.
+   */
+  private readonly blockIndexes: number[];
+
+  /**
+   * Readable so that DelegatedPatternsFilterIndex can group filters that differ in their domain alone.
+   * @param registeredAt The timestamp taken when the claim was registered: tuples stored before it have
+   * a lower one, tuples stored after it a higher one. The base operators produce a solution of the block
+   * within the domain exactly when they stored all of its parts before then, and the composite resource
+   * produces it otherwise (see StemsOperatorStream#isCoveredByProducedBaseTuples). Which part arrives
+   * last decides nothing, so this holds whatever the block's shape. In a star every pattern binds the
+   * anchor, so a later part is dropped as soon as it is stored. In a chain a pattern binding only part
+   * of the anchors cannot tell yet whether its tuple lies in the domain, so the result holding it is
+   * dropped once it binds all anchors, from the timestamps it carries.
+   * @param bound For a bound request, the variable and values it was sent with: the resource only claims
+   * the mappings binding the variable to one of them, so a mapping leaving it unbound is not decided yet.
+   */
   public constructor(
     public readonly blockMask: number,
     public readonly ownerOperatorIndex: number,
     public readonly anchorVars: string[],
     public readonly sourceExtractor: (binding: Bindings) => string[],
     public readonly subjectDomain: string,
+    public readonly registeredAt = Number.NEGATIVE_INFINITY,
+    public readonly bound?: IBoundValues,
   ){
     this.ownerBit = bitForIndex(ownerOperatorIndex);
     this.subjectDomainIsDelimited = isDomainDelimited(subjectDomain);
+    this.blockIndexes = getSetBitIndexes(blockMask);
   }
 
   /**
    * Whether the mapping lies in the part of the block delegated to this composite
    * resource, and may therefore be discarded by the operator holding it.
+   * @param partTimestamps For an intermediate result, the timestamps of the tuples it joined (see
+   * IStemsBindingsMetadata#partTimestamps): it is only discarded when it joined a part of the block stored
+   * after the claim was registered. Omitted for a tuple being stored, which is such a part itself.
   */
-  public shouldFilter(binding: Bindings, doneMask: number, crMask: number): boolean {
-    // Don't filter bindings touched by the CR that created this filter. 
+  public shouldFilter(binding: Bindings, doneMask: number, crMask: number, partTimestamps?: number[]): boolean {
+    // Don't filter bindings touched by the CR that created this filter.
     if (!isDisjointMask(crMask, this.ownerBit)){
       return false;
     }
@@ -109,6 +153,10 @@ export class DelegatedPatternsFilter implements IDelegatedPatterns {
     // If no overlap between block and the involved operators in the binding
     // we never filter.
     if (isDisjointMask(doneMask, this.blockMask)){
+      return false;
+    }
+
+    if (partTimestamps !== undefined && !this.hasPartStoredAfterRegistration(partTimestamps)) {
       return false;
     }
 
@@ -136,7 +184,24 @@ export class DelegatedPatternsFilter implements IDelegatedPatterns {
       return false;
     }
 
+    if (this.bound !== undefined) {
+      const term = binding.get(this.bound.variable);
+      if (term === undefined || !this.bound.values.has(boundValueKey(term))) {
+        return false;
+      }
+    }
+
     return true;
+  }
+
+  private hasPartStoredAfterRegistration(partTimestamps: number[]): boolean {
+    for (const index of this.blockIndexes) {
+      const timestamp = partTimestamps[index];
+      if (timestamp !== undefined && timestamp > this.registeredAt) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
