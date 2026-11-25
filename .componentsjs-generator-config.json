@@ -32,6 +32,7 @@
     "IQueryEngine",
     "ActionContext",
     "Map",
+    "Set",
     "Readable",
     "EventEmitter",
     "FetchDocumentLoader",
