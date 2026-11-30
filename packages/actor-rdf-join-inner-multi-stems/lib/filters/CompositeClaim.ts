@@ -1,3 +1,4 @@
+import { KeysMergeBindingsContext } from '@comunica/context-entries';
 import type { Bindings } from '@comunica/utils-bindings-factory';
 import type { StemsOperatorStream } from '../StemsOperatorStream';
 import type { IBoundValues } from './DelegatedPatternsFilter';
@@ -141,20 +142,36 @@ export class CompositeClaim {
     const registered = (domain: string): boolean =>
       this.registrations.has(domain) || this.boundRegistrations.has(domain);
     let candidates: string[] | undefined;
+    let blankNodeAnchor = false;
     for (const name of this.anchorVars) {
       const term = binding.get(name);
       if (term === undefined) {
         return undefined;
       }
-      // A blank node anchor is placed by its documents, not its value. When every anchor is one, the
-      // earliest registration of any domain is used: the base operators then keep at least the solutions
-      // this lets through, so it can produce a solution twice, but never lose one
+      // A blank node anchor is placed by the source of the tuple below, not by its value
       if (term.termType === 'BlankNode') {
+        blankNodeAnchor = true;
         continue;
       }
       candidates = candidates === undefined ?
         this.domainsOf(term.value).filter(registered) :
         candidates.filter(domain => isWithinDomain(term.value, domain, isDomainDelimited(domain)));
+      if (candidates.length === 0) {
+        return undefined;
+      }
+    }
+    // The composite source names the pod a tuple came from as its source, as the documents of a base tuple are
+    // its sources, by which the base operators place a blank node anchor: the tuple lies in the domains
+    // containing every source. Without sources, the earliest registration of any domain is used: the base
+    // operators then keep at least the solutions this lets through, so it can produce a solution twice, but
+    // never lose one
+    const sources = blankNodeAnchor ? binding.getContextEntry(KeysMergeBindingsContext.sourcesBinding) : undefined;
+    if (sources !== undefined && sources.length > 0) {
+      const containsSources = (domain: string): boolean => {
+        const delimited = isDomainDelimited(domain);
+        return sources.every(source => isWithinDomain(source, domain, delimited));
+      };
+      candidates = (candidates ?? this.domainsOf(sources[0]).filter(registered)).filter(containsSources);
       if (candidates.length === 0) {
         return undefined;
       }
