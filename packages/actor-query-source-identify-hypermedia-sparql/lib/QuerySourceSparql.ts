@@ -294,14 +294,19 @@ export class QuerySourceSparql implements IQuerySource {
       try {
         const operation = await operationPromise;
         const variablesScoped = algebraUtils.inScopeVariables(operation);
-        const countQuery = await this.operationToNormalizedCountQuery(operation);
-
         const undefVariables = QuerySourceSparql.getOperationUndefs(operation);
         variablesCount = variablesScoped.map(variable => ({
           variable,
           canBeUndef: undefVariables.some(undefVariable => undefVariable.equals(variable)),
         }));
 
+        // Without COUNT queries and local estimates nothing is ever cached, so the cardinality is unknown,
+        // and the COUNT query, whose serialization is a good part of a request's cost, is not needed
+        if (!this.cardinalityCountQueries && !this.cardinalityEstimateConstruction) {
+          return resolve({ type: 'estimate', value: Number.POSITIVE_INFINITY, dataset: this.url });
+        }
+
+        const countQuery = await this.operationToNormalizedCountQuery(operation);
         const cachedCardinality = this.cache?.get(countQuery);
         if (cachedCardinality) {
           return resolve(cachedCardinality);

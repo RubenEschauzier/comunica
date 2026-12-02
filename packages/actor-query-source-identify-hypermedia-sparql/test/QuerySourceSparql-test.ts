@@ -477,6 +477,49 @@ describe('QuerySourceSparql', () => {
       ]);
     });
 
+    it('should not build a COUNT query when neither COUNT queries nor local estimates are used', async() => {
+      source = new QuerySourceSparql(
+        url,
+        url,
+        ctx,
+        mediatorHttp,
+        mediatorQuerySerialize,
+        'values',
+        DF,
+        AF,
+        BF,
+        false,
+        64,
+        10,
+        false,
+        false,
+        0,
+        false,
+        {},
+      );
+      const countQuery = jest.spyOn(source, 'operationToNormalizedCountQuery');
+      const stream = source.queryBindings(AF.createPattern(
+        DF.namedNode('s'),
+        DF.variable('p'),
+        DF.namedNode('o'),
+        DF.defaultGraph(),
+      ), ctx);
+      await expect(new Promise(resolve => stream.getProperty('metadata', resolve))).resolves
+        .toEqual({
+          state: expect.any(MetadataValidationState),
+          cardinality: { type: 'estimate', value: Number.POSITIVE_INFINITY, dataset: url },
+          variables: [
+            { variable: DF.variable('p'), canBeUndef: false },
+          ],
+        });
+      expect(countQuery).not.toHaveBeenCalled();
+      await expect(stream).toEqualBindingsStream([
+        BF.fromRecord({ p: DF.namedNode('p1') }),
+        BF.fromRecord({ p: DF.namedNode('p2') }),
+        BF.fromRecord({ p: DF.namedNode('p3') }),
+      ]);
+    });
+
     it('should emit metadata when cardinalityCountQueries is false', async() => {
       source = new QuerySourceSparql(
         url,
