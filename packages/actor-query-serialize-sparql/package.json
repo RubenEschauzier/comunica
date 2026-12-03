@@ -45,6 +45,8 @@
     "@comunica/core": "^5.4.0",
     "@traqula/algebra-sparql-1-2": "^1.3.0",
     "@traqula/core": "^1.3.0",
-    "@traqula/generator-sparql-1-2": "^1.3.0"
+    "@traqula/generator-sparql-1-2": "^1.3.0",
+    "@traqula/rules-sparql-1-1": "^1.3.0",
+    "@traqula/rules-sparql-1-2": "^1.3.0"
   }
 }

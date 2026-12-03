@@ -104,5 +104,51 @@ describe('ActorQuerySerializeSparql', () => {
         indentWidth: 0,
       })).resolves.toEqual({ query: `SELECT ?s WHERE { ?s <ex:p> <ex:o> . ?s <ex:p2> <ex:o2> . }` });
     });
+
+    it('should write xsd:string literals as plain literals', async() => {
+      await expect(actor.run({
+        operation: AF.createProject(
+          AF.createJoin([
+            AF.createValues([ DF.variable('o') ], [
+              { o: DF.literal('a') },
+              { o: DF.literal('b', DF.namedNode('http://www.w3.org/2001/XMLSchema#string')) },
+              { o: DF.literal('c', 'en') },
+              { o: DF.literal('1', DF.namedNode('http://www.w3.org/2001/XMLSchema#integer')) },
+              { o: DF.namedNode('ex:o') },
+            ]),
+            AF.createBgp([
+              AF.createPattern(DF.variable('s'), DF.namedNode('ex:p'), DF.variable('o')),
+              AF.createPattern(DF.variable('s'), DF.namedNode('ex:p2'), DF.literal('d')),
+            ]),
+          ], false),
+          [ DF.variable('s') ],
+        ),
+        queryFormat: { language: 'sparql', version: '1.2' },
+        context,
+        newlines: false,
+        indentWidth: 0,
+      })).resolves.toEqual({
+        query: `SELECT ?s WHERE { VALUES ?o { "a" "b" "c"@en "1"^^<http://www.w3.org/2001/XMLSchema#integer> <ex:o> } ?s <ex:p> ?o . ?s <ex:p2> "d" . }`,
+      });
+    });
+
+    it('should write xsd:string literals in expressions as plain literals', async() => {
+      await expect(actor.run({
+        operation: AF.createProject(
+          AF.createFilter(
+            AF.createPattern(DF.variable('s'), DF.namedNode('ex:p'), DF.variable('o')),
+            AF.createOperatorExpression('=', [
+              AF.createTermExpression(DF.variable('o')),
+              AF.createTermExpression(DF.literal('a')),
+            ]),
+          ),
+          [ DF.variable('s') ],
+        ),
+        queryFormat: { language: 'sparql', version: '1.2' },
+        context,
+        newlines: false,
+        indentWidth: 0,
+      })).resolves.toEqual({ query: `SELECT ?s WHERE { ?s <ex:p> ?o . FILTER ( ( ?o = "a" ) ) }` });
+    });
   });
 });
