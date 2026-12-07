@@ -1,0 +1,21 @@
+{
+  "@context": [
+    "https://linkedsoftwaredependencies.org/bundles/npm/componentsjs/^6.0.0/components/context.jsonld",
+    "https://linkedsoftwaredependencies.org/bundles/npm/@comunica/actor-query-source-identify-hypermedia-sparql/^5.0.0/components/context.jsonld"
+  ],
+  "@id": "urn:comunica:default:query-source-identify-hypermedia/overrides#sparql-count-avoid-none",
+  "@type": "Override",
+  "comment": "Never stop sending COUNT queries to an endpoint after one failed or timed out. That state belongs to the actor and survives cache invalidation, so it would carry over from one query to the next.",
+  "overrideInstance": {
+    "@id": "urn:comunica:default:query-source-identify-hypermedia/actors#sparql"
+  },
+  "overrideSteps": [
+    {
+      "@type": "OverrideParameters",
+      "overrideValue": {
+        "@type": "ActorQuerySourceIdentifyHypermediaSparql",
+        "countAvoidDuration": 0
+      }
+    }
+  ]
+}
