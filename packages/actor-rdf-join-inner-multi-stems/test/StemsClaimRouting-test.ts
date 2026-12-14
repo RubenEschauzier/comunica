@@ -12,7 +12,7 @@ import { RouterFixedMinimalIndex } from '../lib/routers/FixedRouter';
 import { RouterLotteryScheduling } from '../lib/routers/LotteryRouter';
 import { StemsControllerStream, TimestampGenerator } from '../lib/StemsControllerStream';
 import { StemsOperatorStream, type HashFunction, type JoinFunction } from '../lib/StemsOperatorStream';
-import { computePairwiseJoinVariables } from '../lib/utils/JoinVariables';
+import { computePairwiseJoinVariables, hasCartesianProduct } from '../lib/utils/JoinVariables';
 
 const DF = new DataFactory();
 const BF = new BindingsFactory(DF);
@@ -93,6 +93,9 @@ describe('SteMs routing with claimed composite resources', () => {
     early: number[];
     // Per composite resource and request, after how many ticks it is registered (ascending per composite)
     delay: number[][];
+    // Whether every pattern also has a constant subject in common, through which the join connects parts
+    // sharing no variable, as with the patterns of a star around a constant
+    hub: boolean;
   }
 
   const SHAPES: { patterns: [string, string][]; blocks: number[][] }[] = [
@@ -105,6 +108,21 @@ describe('SteMs routing with claimed composite resources', () => {
     {
       patterns: [[ 'a', 'b' ], [ 'b', 'c' ], [ 'b', 'd' ], [ 'd', 'e' ]],
       blocks: [[ 1, 2 ], [ 3 ], [ 0 ], [ 0, 1 ], [ 2, 3 ]],
+    },
+  ];
+  // Parts sharing no variable, joined as a cartesian product through a constant subject they have in common (see
+  // ICase#hub), as the parts of a star around a constant are (FedShop q02, q12): a composite resource over one
+  // part shares no variable with the other
+  const CARTESIAN_SHAPES: { patterns: [string, string][]; blocks: number[][] }[] = [
+    // Two chains a-b-c and d-e-f
+    {
+      patterns: [[ 'a', 'b' ], [ 'b', 'c' ], [ 'd', 'e' ], [ 'e', 'f' ]],
+      blocks: [[ 0, 1 ], [ 2, 3 ], [ 0 ], [ 3 ]],
+    },
+    // A star on a, and two patterns sharing nothing with it or each other
+    {
+      patterns: [[ 'a', 'b' ], [ 'a', 'c' ], [ 'd', 'e' ], [ 'f', 'g' ]],
+      blocks: [[ 0, 1 ], [ 2 ], [ 3 ]],
     },
   ];
   // The same star, also together with the hop hanging off d (an extended block, see forward)
@@ -154,10 +172,16 @@ describe('SteMs routing with claimed composite resources', () => {
    * sent together (one OPTIONAL request, or two requests): both whole, the star holding only the rows the
    * extension does not extend.
    */
-  function generateCase(seed: number, anchorComplete: boolean, boundRequests = false, nested = false): ICase {
+  function generateCase(
+    seed: number,
+    anchorComplete: boolean,
+    boundRequests = false,
+    nested = false,
+    cartesian = false,
+  ): ICase {
     const random = mulberry32(seed);
     const pick = (n: number): number => Math.floor(random() * n);
-    const shapes = nested ? NESTED_SHAPES : SHAPES;
+    const shapes = cartesian ? CARTESIAN_SHAPES : nested ? NESTED_SHAPES : SHAPES;
     const shape = shapes[pick(shapes.length)];
     const value = (): string => `${POD(pick(3))}e${pick(2)}`;
     const base = shape.patterns.map(([ s, o ]) => {
@@ -247,6 +271,7 @@ describe('SteMs routing with claimed composite resources', () => {
       composites,
       early: base.map(rows => pick(rows.length + 1)),
       delay: composites.map(composite => composite.batches.map(() => pick(4)).sort((a, b) => a - b)),
+      hub: cartesian,
     };
   }
 
@@ -271,6 +296,10 @@ describe('SteMs routing with claimed composite resources', () => {
     const baseVariables = testCase.patterns.map((_, i) => variablesOf([ i ]));
     const compositeVariables = testCase.composites.map(composite => variablesOf(composite.patterns));
     const joinVariables = computePairwiseJoinVariables([ ...baseVariables, ...compositeVariables ]);
+    // As ActorRdfJoinMultiStems and StemsAdaptiveJoinComponent decide it: every operator of a component with a
+    // cartesian product keeps its tuples for probes sharing no variable with it
+    const hasCartesian = hasCartesianProduct(baseVariables);
+    const namedNodes = testCase.hub ? [ DF.namedNode('http://example.org/hub') ] : [];
 
     const timestamps = new TimestampGenerator();
     const baseSources = testCase.base.map((rows, i) => deferredSource(
@@ -286,9 +315,9 @@ describe('SteMs routing with claimed composite resources', () => {
       1 << i,
       [ pattern(i) ],
       baseVariables[i],
-      [],
+      namedNodes,
       joinVariables[i],
-      false,
+      hasCartesian,
     ));
     const controller = new StemsControllerStream(operators, router, 1);
 
@@ -357,9 +386,9 @@ describe('SteMs routing with claimed composite resources', () => {
         composite.patterns.reduce((mask, p) => mask | (1 << p), 0),
         composite.patterns.map(pattern),
         compositeVariables[c],
-        [],
+        namedNodes,
         joinVariables[testCase.patterns.length + c],
-        false,
+        hasCartesian,
       );
       compositeOperators.set(c, operator);
       controller.addOperator(operator, metadata(composite.domains[0]));
@@ -416,12 +445,14 @@ describe('SteMs routing with claimed composite resources', () => {
       decisions = 0;
     });
 
-    type Variant = [string, string, () => IStemsRouter, boolean, boolean, boolean];
+    type Variant = [string, string, () => IStemsRouter, boolean, boolean, boolean, boolean];
     it.each(routers.flatMap(([ name, createRouter ]): Variant[] => [
-      [ 'stars', name, createRouter, true, false, false ],
-      [ 'chains', name, createRouter, false, false, false ],
-      [ 'bound requests', name, createRouter, false, true, false ],
-      [ 'blocks sent together with their extension', name, createRouter, false, true, true ],
+      [ 'stars', name, createRouter, true, false, false, false ],
+      [ 'chains', name, createRouter, false, false, false, false ],
+      [ 'bound requests', name, createRouter, false, true, false, false ],
+      [ 'blocks sent together with their extension', name, createRouter, false, true, true, false ],
+      [ 'parts joined as a cartesian product', name, createRouter, false, false, false, true ],
+      [ 'parts joined as a cartesian product, with bound requests', name, createRouter, false, true, false, true ],
     ]))('produces the plain join exactly once for %s (%s router)', async(
       _shapes,
       __,
@@ -429,10 +460,11 @@ describe('SteMs routing with claimed composite resources', () => {
       anchorComplete,
       bound,
       nested,
+      cartesian,
     ) => {
       const failures: string[] = [];
       for (const seed of seeds) {
-        const testCase = generateCase(seed, anchorComplete, bound, nested);
+        const testCase = generateCase(seed, anchorComplete, bound, nested, cartesian);
         const expected = join(testCase.base).map(serialize).sort();
         const actual = await runWithTimeout(testCase, createRouter());
         if (actual === undefined) {

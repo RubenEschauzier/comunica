@@ -168,5 +168,48 @@ describe('StemsAdaptiveJoinComponent', () => {
         operationToOperatorIndex: [ 0 ],
       }));
     });
+
+    function createComponent(variableValues: string[][], hasCartesian?: boolean): any {
+      const entries = createEntries(variableValues);
+      for (const [ index, entry ] of entries.entries()) {
+        (<any> entry).operation = AF.createPattern(
+          DF.namedNode('ex:hub'),
+          DF.namedNode(`ex:p${index}`),
+          DF.variable(variableValues[index][0]),
+          DF.defaultGraph(),
+        );
+      }
+      const controller = { numOperators: entries.length, addOperator: jest.fn(), addDelegatedBlock: jest.fn() };
+      const created = new StemsAdaptiveJoinComponent(<any> {
+        id: 'test',
+        joinEntries: entries,
+        stemsControllerStream: controller,
+        router: undefined,
+        timestampGenerator: undefined,
+        hashFn: undefined,
+        joinFn: undefined,
+        dataFactory: DF,
+        hasCartesian,
+      });
+      created.addCompositeSource([ entries[0].operation ], new ArrayIterator<RDF.Bindings>([], { autoStart: false }), {
+        authoritativeDomain: 'http://pod-a/',
+        anchorTerms: [ DF.namedNode('ex:hub') ],
+      });
+      return controller.addOperator.mock.calls[0][0];
+    }
+
+    it('keeps composite tuples for probes sharing no variable with them in a cartesian component', () => {
+      // <hub> :p0 ?a . <hub> :p1 ?b: the parts share only the constant, so a probe from one binds nothing of the other
+      expect(createComponent([[ 'a' ], [ 'b' ]]).canBeCartesian).toBe(true);
+    });
+
+    it('does not keep them in a component without a cartesian product', () => {
+      expect(createComponent([[ 'a' ], [ 'a' ]]).canBeCartesian).toBe(false);
+    });
+
+    it('follows the component as its base operators were told', () => {
+      expect(createComponent([[ 'a' ], [ 'a' ]], true).canBeCartesian).toBe(true);
+      expect(createComponent([[ 'a' ], [ 'b' ]], false).canBeCartesian).toBe(false);
+    });
   });
 });

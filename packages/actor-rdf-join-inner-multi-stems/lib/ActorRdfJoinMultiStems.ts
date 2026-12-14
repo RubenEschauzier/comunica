@@ -35,7 +35,7 @@ import type { IStemsRouterFactory } from './routers/BaseRouter';
 import { AdaptiveJoinController } from '../../actor-context-preprocess-set-stems-adaptive-join-controller/lib/AdaptiveJoinController';
 import { StemsAdaptiveJoinComponent } from '@comunica/actor-context-preprocess-set-stems-adaptive-join-controller/lib/StemsAdaptiveJoinComponent';
 import { bitForIndex } from './utils/BitUtils';
-import { computePairwiseJoinVariables } from './utils/JoinVariables';
+import { computePairwiseJoinVariables, hasCartesianProduct } from './utils/JoinVariables';
 import { Bindings } from '@comunica/utils-bindings-factory';
 
 /**
@@ -121,12 +121,10 @@ export class ActorRdfJoinMultiStems extends ActorRdfJoin<IActorRdfJoinMultiStems
     const eddieEntriesInput: IJoinEntryWithMetadata[][] = [];
     for (const [ componentIndex, connectedComponentEntries ] of connectedComponents.entries.entries()) {
       const entriesJoinVariables: RDF.Variable[][][] = await this.getJoinVariables(connectedComponentEntries);
-      let componentHasCartesian = false;
-      for (const joinVariableEntry of entriesJoinVariables) {
-        if (joinVariableEntry.length === 0) {
-          componentHasCartesian = true;
-        }
-      }
+      // Not only an entry sharing no variable with any other: groups of entries each connected inside, but only
+      // through a constant to each other, are joined as a cartesian product as well
+      const componentHasCartesian = hasCartesianProduct(await Promise.all(connectedComponentEntries
+        .map(async entry => (await entry.output.metadata()).variables.map(x => x.variable))));
       const stemOperators: StemsOperatorStream[] = [];
       const inputStreams = [];
 
@@ -198,6 +196,7 @@ export class ActorRdfJoinMultiStems extends ActorRdfJoin<IActorRdfJoinMultiStems
             joinFn: <JoinFunction> ActorRdfJoin.joinBindings,
             dataFactory: new DataFactory(),
             metadata: {},
+            hasCartesian: componentHasCartesian,
           }
         );
         adaptiveJoinController.registerComponent(component);

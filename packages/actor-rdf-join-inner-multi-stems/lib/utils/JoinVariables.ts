@@ -45,3 +45,35 @@ export function computePairwiseJoinVariables(variableSets: RDF.Variable[][]): RD
 
   return result;
 }
+
+/**
+ * Whether joining entries with these variable sets takes a cartesian product: whether the entries fall into more
+ * than one group connected through shared variables. A join component can still hold such groups, connected
+ * through a constant they have in common (as the patterns of a star around a constant subject are), which the
+ * router follows without any variable to join on. Every operator then has to keep its tuples for probes sharing no
+ * variable with it (see StemsOperatorStream#canBeCartesian).
+ *
+ * An entry sharing no variable with any other is such a group on its own, but two groups can also each be
+ * connected inside, such as two chains hanging off one constant.
+ */
+export function hasCartesianProduct(variableSets: RDF.Variable[][]): boolean {
+  if (variableSets.length < 2) {
+    return false;
+  }
+  const reached = new Set<number>([ 0 ]);
+  const reachedVariables = new Set(variableSets[0].map(variable => variable.value));
+  let grown = true;
+  while (grown) {
+    grown = false;
+    for (const [ i, variables ] of variableSets.entries()) {
+      if (!reached.has(i) && variables.some(variable => reachedVariables.has(variable.value))) {
+        reached.add(i);
+        for (const variable of variables) {
+          reachedVariables.add(variable.value);
+        }
+        grown = true;
+      }
+    }
+  }
+  return reached.size < variableSets.length;
+}

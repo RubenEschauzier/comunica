@@ -3,7 +3,7 @@ import { AsyncReiterableArray } from 'asyncreiterable';
 import type * as RDF from '@rdfjs/types';
 import type { Bindings, IJoinEntryWithMetadata } from '@comunica/types';
 import { Algebra, algebraUtils } from '@comunica/utils-algebra';
-import { IStemsRouter, ITimestampGenerator, JoinFunction, StemsControllerStream, StemsOperatorStream, computePairwiseJoinVariables, indexesToMask, operationsEqual } from '@comunica/actor-rdf-join-inner-multi-stems';
+import { IStemsRouter, ITimestampGenerator, JoinFunction, StemsControllerStream, StemsOperatorStream, computePairwiseJoinVariables, hasCartesianProduct, indexesToMask, operationsEqual } from '@comunica/actor-rdf-join-inner-multi-stems';
 import { HashFunction } from '@comunica/bus-hash-bindings';
 import { IAdaptiveJoinComponent } from './IAdaptiveJoinController';
 
@@ -22,6 +22,12 @@ export class StemsAdaptiveJoinComponent implements IAdaptiveJoinComponent {
   protected readonly joinFn: JoinFunction;
   protected readonly dataFactory: RDF.DataFactory;
   protected readonly metadata?: Record<string, any>;
+  /**
+   * Whether the component joins entries that share no variable with any other entry (a cartesian product),
+   * in which case every operator, composite resources included, keeps its tuples for probes sharing no variable
+   * with it (see StemsOperatorStream#canBeCartesian).
+   */
+  protected readonly hasCartesian: boolean;
   protected readonly compositeSources: Map<number, AsyncReiterableArray<AsyncIterator<Bindings>>> = new Map();
   /**
    * The operator reading each entry of compositeSources, by the same mask.
@@ -40,6 +46,9 @@ export class StemsAdaptiveJoinComponent implements IAdaptiveJoinComponent {
     this.joinFn = args.joinFn;
     this.dataFactory = args.dataFactory;
     this.metadata = args.metadata;
+    this.hasCartesian = args.hasCartesian ?? hasCartesianProduct(
+      args.joinEntries.map(entry => entry.metadata.variables.map(variable => variable.variable)),
+    );
   }
 
   public get ended(): boolean {
@@ -137,7 +146,11 @@ export class StemsAdaptiveJoinComponent implements IAdaptiveJoinComponent {
       operatorVariables,
       operatorNamedNodes,
       componentJoinVariables,
-      false,
+      // In a component with a cartesian product, a probe can reach an operator this resource is attached to
+      // without binding any of its variables, such as the parts of a star joined only through a constant
+      // subject. Without its tuples kept for such probes, a tuple stored after the resource's tuple would never
+      // join it, and with the base tuples the resource claims dropped, the solution would be lost
+      this.hasCartesian,
     );
 
     // Attach the operator to the StemsControllerStream and recalculate routes.
@@ -261,4 +274,9 @@ export interface IAdaptiveJoinComponentSteMsArgs {
   joinFn: JoinFunction;
   dataFactory: RDF.DataFactory;
   metadata?: Record<string, any>;
+  /**
+   * Whether the component has a cartesian product, as its base operators were told. Computed from the join
+   * entries when left out.
+   */
+  hasCartesian?: boolean;
 }
